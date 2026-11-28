@@ -34,6 +34,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import { harnessBinary } from "./adapters.ts";
+import { heartbeatsLogPath } from "./heartbeat.ts";
 import {
   classifyHarnessOutage,
   handleHarnessOutage,
@@ -165,8 +166,13 @@ function isCompletedTimeout(result: RunResult): boolean {
 }
 
 function defaultRepo(routineId: string): string {
-  if (routineId.startsWith("last-stack-") || routineId.includes("fkanban")) {
-    return "EdgeVector/last-stack";
+  // Last Stack retired on 2026-11-28 and its repo is archived (no new issues).
+  // The kept `last-stack-*` routines live in EdgeVector/host-ops.
+  if (routineId.startsWith("last-stack-")) {
+    return "EdgeVector/host-ops";
+  }
+  if (routineId.includes("fkanban")) {
+    return "EdgeVector/fkanban";
   }
   if (
     routineId.startsWith("dogfood-") ||
@@ -509,14 +515,6 @@ function isMissingBrainRecord(res: ReturnType<typeof spawnSync>): boolean {
 export function isFieldValueTooLarge(res: ReturnType<typeof spawnSync>): boolean {
   const text = `${res.stderr || ""}\n${res.stdout || ""}`;
   return /field_value_too_large|HTTP 413/i.test(text);
-}
-
-function heartbeatsLogPath(): string {
-  return (
-    process.env.ROUTINES_HEARTBEATS_FILE ||
-    process.env.LAST_STACK_HEARTBEATS_FILE ||
-    join(homedir(), ".last-stack", "logs", "routine-heartbeats.log")
-  );
 }
 
 /**

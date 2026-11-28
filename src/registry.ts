@@ -4,7 +4,7 @@
 // The registry lives on disk (NOT in LastDB) on purpose: the scheduler must
 // keep firing — or fail loudly — during a brain outage, per the workspace
 // brain-down standing rules. Heartbeats are in
-// ~/.last-stack/logs/routine-heartbeats.log. Run history is in $ROUTINES_HOME/runs.
+// ~/.local/state/last-stack/runtime/logs/routine-heartbeats.log. Run history is in $ROUTINES_HOME/runs.
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -35,7 +35,7 @@ export function isHarness(value: string): value is Harness {
 
 export interface RoutineEntry {
   id: string;
-  /** Path to a prompt file (usually ~/.last-stack/routines/<name>.md). */
+  /** Path to a prompt file (for example ~/.local/share/host-ops/routines/<name>.md). */
   promptPath?: string;
   /** Inline prompt text (mutually exclusive with promptPath). */
   prompt?: string;
