@@ -42,6 +42,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readdirSync, readSync } f
 import { join } from "node:path";
 
 import { daemonLogDir, registryDir, routinesHome } from "./paths.ts";
+import { heartbeatsLogPath } from "./heartbeat.ts";
 
 /**
  * Staleness bound for condition A, in milliseconds.
@@ -304,14 +305,8 @@ export function classifyFreeze(input: FreezeInput): FreezeVerdict {
   };
 }
 
-/** Resolve the heartbeats log path the same way `src/heartbeat.ts` writes it. */
-export function heartbeatsLogPath(): string {
-  return (
-    process.env.ROUTINES_HEARTBEATS_FILE ||
-    process.env.LAST_STACK_HEARTBEATS_FILE ||
-    join(process.env.HOME ?? "", ".last-stack", "logs", "routine-heartbeats.log")
-  );
-}
+/** The heartbeats log path, resolved exactly as `src/heartbeat.ts` writes it. */
+export { heartbeatsLogPath };
 
 /**
  * Read the last `bytes` of a file as text.

@@ -113,18 +113,6 @@ export function loadProjectConfig(opts: { force?: boolean } = {}): ProjectConfig
     return cached;
   }
 
-  // 2) last-stack helper
-  const helper = process.env.LAST_STACK_ROOT
-    ? join(process.env.LAST_STACK_ROOT, "bin", "last-stack-config-get")
-    : join(homedir(), ".last-stack", "bin", "last-stack-config-get");
-  const viaHelper = tryCmd(helper, ["workspace-config"]);
-  if (viaHelper) {
-    cached = parseBody(viaHelper, "last-stack-config-get");
-    cachedAt = now;
-    cachedEnvRoot = envRoot;
-    return cached;
-  }
-
   cached = { source: "none" };
   cachedAt = now;
   cachedEnvRoot = envRoot;

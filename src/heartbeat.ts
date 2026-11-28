@@ -2,7 +2,8 @@
 // to a **filesystem log** (not LastDB / brain). Full-body brain rewrites of
 // routine-heartbeats ballooned Mini record storage; heartbeats must stay off DB.
 //
-// Default: ~/.last-stack/logs/routine-heartbeats.log
+// Default: ~/.local/state/last-stack/runtime/logs/routine-heartbeats.log (the
+// file the retired ~/.last-stack/logs link pointed at; Last Stack retired 2026-11-28)
 // Override: LAST_STACK_HEARTBEATS_FILE, or ROUTINES_HEARTBEATS_FILE
 //
 // Writing is best-effort and NEVER fatal to a run.
@@ -14,12 +15,13 @@ import { homedir } from "node:os";
 import type { RunResult } from "./runner.ts";
 import type { RoutineEntry } from "./registry.ts";
 
-/** Resolve the heartbeats log path (filesystem only). */
-function heartbeatsLogPath(): string {
+/** Resolve the heartbeats log path (filesystem only). The one resolver: freeze-watch
+ * and error-escalate read the file this returns. */
+export function heartbeatsLogPath(): string {
   return (
     process.env.ROUTINES_HEARTBEATS_FILE ||
     process.env.LAST_STACK_HEARTBEATS_FILE ||
-    join(homedir(), ".last-stack", "logs", "routine-heartbeats.log")
+    join(homedir(), ".local", "state", "last-stack", "runtime", "logs", "routine-heartbeats.log")
   );
 }
 
