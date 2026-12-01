@@ -69,6 +69,12 @@ def record_keys_for(entry):
     return {"primary": primary, "alternates": alternates}
 
 
+def fleet_via(contract):
+    # A manifest with marked fields reads through the field; a base arm from before the move names by_fleet.
+    status = contract["status"]
+    return status["field_map"]["fleet_bucket"] if status["definition"].get("field_keys") else "by_fleet"
+
+
 def place_app_schemas(node, checkout):
     # The app no longer declares schemas. Place them the way the installer does,
     # through the owner socket, from this arm's manifest.
@@ -162,7 +168,7 @@ def cli(args, binary, node, home, verb, *flags, allow_failure=False):
                 limit = max(1, min(128, 5000 // (16 * (1 + 2 * len(args.contract["status"]["definition"]["fields"])))))
                 reads = [{"schema": configured["schemas"]["status"]["runtime"],
                     "range": {"hash": f"routines#{bucket:02x}"},
-                    "via": "by_fleet", "limit": limit} for bucket in range(16)]
+                    "via": fleet_via(args.contract), "limit": limit} for bucket in range(16)]
                 save(node.output / "failed-native-read.json", {"reads": reads, "actual_reply": node.call("/v1/read", {"reads": reads})[0]})
                 save(node.output / "failed-read-node-status.json", node.call("/api/status")[0])
             except Exception as error:
@@ -340,7 +346,7 @@ def native_pages(node, binding, contract, expected_rows):
     observed = []
     pending = [{"hash": f"routines#{bucket:02x}", "cursor": None, "previous": None, "seen": set()} for bucket in range(16)]
     for _ in range(10000):
-        reads = [{"schema": binding, "range": {"hash": state["hash"]}, "via": "by_fleet", "limit": 7,
+        reads = [{"schema": binding, "range": {"hash": state["hash"]}, "via": fleet_via(contract), "limit": 7,
                   **({"cursor": state["cursor"]} if state["cursor"] is not None else {})} for state in pending]
         remaining = []
         for state, reply in zip(pending, read_pages(node, reads)):

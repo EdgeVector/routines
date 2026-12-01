@@ -3,13 +3,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
 import { AppApiError, LastDbClient, TransportError, UnexpectedResponseError, udsTransport, type ErrorEnvelope, type FieldValues, type ReadItem, type ReadResult, type Record as SdkRecord, type WriteItem } from "@lastdb/app-sdk";
-import { FLEET_ALTERNATE, SCHEMA_NAMES, SCHEMAS, localFields, wireFields, type SchemaKey } from "./status-schema.ts";
+import { FLEET_ALTERNATE, SCHEMA_NAMES, fieldRules, SCHEMAS, localFields, wireFields, type SchemaKey } from "./status-schema.ts";
 
 export type FieldMap = Record<string, string>;
 export type SchemaProfile = { key: SchemaKey; canonical: boolean };
 export type StoredRecord = { fields: FieldMap; revision: string };
 export type KeyRead = { schemaHash: string; keyHash: string; keyRange?: string; fields: string[] };
-export type HashRead = { schemaHash: string; keyHash: string; fields: string[]; maxRows: number; keyName?: "by_fleet" };
+export type HashRead = { schemaHash: string; keyHash: string; fields: string[]; maxRows: number; via?: string };
 export type Mutation = { schemaHash: string; keyHash: string; keyRange?: string; fields: FieldMap; mutationType: "create" | "replace" | "delete"; revision?: string };
 export type HashRow = { keyHash: string; keyRange: string; fields: FieldMap; revision: string };
 export interface LastDbPublisherClient {
@@ -25,6 +25,8 @@ export class LastDbPublishError extends Error {
 export type LastDbClientOptions = { socketPath?: string };
 const BATCH_SIZE = 64;
 const READ_WORK_KEYS = 10_000;
+const KEY_FILLING = "alternate key filling";
+const FILLING_ATTEMPTS = 8;
 const REQUEST_TIMEOUT_MS = 120_000;
 
 function hashReadPageLimit(reads: readonly HashRead[]): number {
@@ -32,7 +34,7 @@ function hashReadPageLimit(reads: readonly HashRead[]): number {
   // each full record, and this bound still keeps a range read finite.
   const keysPerRecord = reads.reduce((sum, read) => {
     const fields = new Set(read.fields);
-    if (read.keyName) {
+    if (read.via) {
       fields.add(FLEET_ALTERNATE.hashField);
       for (const field of FLEET_ALTERNATE.rangeFields) fields.add(field);
     }
@@ -89,9 +91,20 @@ export function newLastDbPublisherClient(opts: LastDbClientOptions = {}): LastDb
     const profile = selected(schema);
     return profile.canonical ? localFields(profile.key, fields) : fields;
   };
+  // A read through a marked field that LastDB is still filling waits on the
+  // node, then is refused with this text. The read is sent again.
+  const filling = (text: string) => text.toLowerCase().includes(KEY_FILLING);
   const readBatch = async (reads: ReadItem[]) => {
-    try { return await db.read(reads); }
-    catch (error) { throw mapSdkError(error); }
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const results = await db.read(reads);
+        const refused = results.some((result) => isReadError(result) && filling(result.error.message));
+        if (!refused || attempt >= FILLING_ATTEMPTS) return results;
+      } catch (error) {
+        if (!(error instanceof Error && filling(error.message)) || attempt >= FILLING_ATTEMPTS) throw mapSdkError(error);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+    }
   };
   const readKeys = async (reads: KeyRead[]) => {
     const out: (StoredRecord | null)[] = [];
@@ -127,7 +140,7 @@ export function newLastDbPublisherClient(opts: LastDbClientOptions = {}): LastDb
           fields: read.fields.length ? read.fields : SCHEMAS[selected(read.schemaHash).key].fields })));
         const results = await readBatch(pending.map(({ read, cursor }) => ({
           schema: read.schemaHash, range: { hash: read.keyHash }, limit,
-          ...(read.keyName ? { via: read.keyName } : {}), ...(cursor === undefined ? {} : { cursor }),
+          ...(read.via ? { via: fieldRules(selected(read.schemaHash).key)[read.via]![0] } : {}), ...(cursor === undefined ? {} : { cursor }),
         })));
         const next: typeof pending = [];
         results.forEach((result, index) => {
@@ -179,7 +192,7 @@ export function newLastDbPublisherClient(opts: LastDbClientOptions = {}): LastDb
 }
 
 function storedRow(read: HashRead, row: SdkRecord, fields: FieldMap): HashRow {
-  if (read.keyName) {
+  if (read.via) {
     if (row.key.range !== null || row.key.hash !== fields.id || fields.fleet_bucket !== read.keyHash || !fields.sk) {
       throw new LastDbPublishError("alternate_read_ambiguous", "A fleet alternate key does not match its primary record.");
     }
@@ -198,26 +211,19 @@ function appMutation(profile: SchemaProfile, mutation: Mutation): WriteItem {
     return { op: "delete", schema: mutation.schemaHash, key, revision: mutation.revision };
   }
   const record = profile.canonical ? wireFields(profile.key, mutation.fields) : mutation.fields;
-  const alternates = profile.key === "status" ? statusAlternate(mutation.fields) : undefined;
   if (mutation.mutationType === "create") {
-    return { op: "create", schema: mutation.schemaHash, key, record, ...(alternates ? { alternates } : {}) };
+    return { op: "create", schema: mutation.schemaHash, key, record };
   }
   if (!mutation.revision) throw new LastDbPublishError("revision_required", "A replace needs the revision from the read.");
-  return { op: "replace", schema: mutation.schemaHash, key, revision: mutation.revision, record, ...(alternates ? { alternates } : {}) };
-}
-
-function statusAlternate(fields: FieldMap): { by_fleet: { hash: string; range: string } } {
-  const hash = fields.fleet_bucket, range = fields.sk;
-  if (!hash || !range) throw new LastDbPublishError("alternate_incomplete", "A status write needs its fleet bucket and sort key.");
-  return { by_fleet: { hash, range } };
+  return { op: "replace", schema: mutation.schemaHash, key, revision: mutation.revision, record };
 }
 
 // Page selectors only. Field values stay out of the trace.
 function recordRangePage(read: HashRead, cursor: string | undefined, limit: number, returned: number, nextCursor: string | null, status: number | null, error: string | null): void {
   const file = process.env.ROUTINES_STATUS_READ_TRACE_FILE;
-  if (!file || (!read.keyName && !(limit > 2))) return;
+  if (!file || (!read.via && !(limit > 2))) return;
   const page = { call_id: process.env.ROUTINES_STATUS_READ_TRACE_ID ?? String(process.pid),
-    schema: read.schemaHash, key_name: read.keyName ?? "primary", filter: { HashKey: read.keyHash },
+    schema: read.schemaHash, key_name: read.via ?? "primary", filter: { HashKey: read.keyHash },
     fields: read.fields, limit, offset: 0, cursor: cursor ?? null, status, returned_count: returned,
     has_more: nextCursor !== null, next_cursor: nextCursor, error };
   writeFileSync(file, JSON.stringify(page) + "\n", { flag: "a", mode: 0o600 });

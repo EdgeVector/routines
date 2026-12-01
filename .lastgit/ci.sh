@@ -52,3 +52,17 @@ if [ -f tsconfig.json ]; then
   echo "bunx tsc --noEmit"
   bunx tsc --noEmit
 fi
+
+# 3. manifest: no named alternate key, and exactly the marked field of RoutineStatus
+echo "== lastdb-app.json alternate keys =="
+want_version=$(jq -r .version package.json)
+jq -e --arg version "$want_version" '
+  .app_id == "routines" and .version == $version
+  and (.schemas | all(.record_keys.alternates == {}))
+  and (.schemas[] | select(.name == "RoutineStatus") | .field_keys == {
+        "routine_fleet_bucket_key": {"alternate_key": {"order_by": ["routine_schedule_status_text", "routine_display_group_identifier"]}}})
+  and ([.schemas[] | select(.name != "RoutineStatus") | has("field_keys")] | any | not)
+' lastdb-app.json >/dev/null || {
+  echo "lastdb-app.json: wrong version, a named alternate key, or the marked fields of RoutineStatus" >&2
+  exit 1
+}

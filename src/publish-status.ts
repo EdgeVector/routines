@@ -259,7 +259,7 @@ function savePublishWatermark(path: string, state: PublishWatermark, currentIds:
 
 async function findStaleRoutineRows(client: LastDbPublisherClient, schema: string, currentIds: Set<string>): Promise<HashRow[]> {
   const pages = await client.queryByHashes(Array.from({ length: FLEET_STATUS_BUCKET_COUNT }, (_, bucket) => ({
-    schemaHash: schema, keyName: "by_fleet" as const, keyHash: fleetBucketKey(ROUTINES_FLEET_ID, bucket),
+    schemaHash: schema, via: "fleet_bucket" as const, keyHash: fleetBucketKey(ROUTINES_FLEET_ID, bucket),
     fields: ["id", "fleet_bucket", "sk", "updated_at"], maxRows: 100_000,
   })));
   const rows = pages.flat(), ids = rows.map((row) => requiredField(row.fields, "id"));
@@ -292,7 +292,7 @@ export async function readFleetStatus(options: ReadFleetStatusOptions = {}): Pro
     const pages = await client.queryByHashes(Array.from({ length: bucketCount }, (_, bucket) => ({
         schemaHash: schemaHashes.status,
         keyHash: fleetBucketKey(ROUTINES_FLEET_ID, bucket),
-        keyName: "by_fleet" as const,
+        via: "fleet_bucket" as const,
         fields: [...STATUS_FIELDS],
         maxRows: Math.max(expectedRows + bucketCount, 256),
     })));

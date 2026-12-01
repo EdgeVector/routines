@@ -16,6 +16,8 @@ export interface SchemaDefinition {
   purpose_statement: string;
   schema_type: "Hash" | "HashRange";
   record_keys: { primary: RecordKeyDefinition; alternates: Record<string, RecordKeyDefinition> };
+  /** Fields marked as alternate keys. LastDB computes the entries from the record. */
+  field_keys?: Record<string, { alternate_key: true | { order_by: string[] } }>;
   fields: string[];
   field_types: Record<string, FieldType>;
   field_descriptions: Record<string, string>;
@@ -195,17 +197,18 @@ export function canonicalDefinition(key: SchemaKey): SchemaDefinition {
     field_types: Object.fromEntries(source.fields.map((field) => [name(field), source.field_types[field]!])),
     field_descriptions: Object.fromEntries(source.fields.map((field) => [name(field), rules[field]![1]])),
     field_data_classifications: Object.fromEntries(source.fields.map((field) => [name(field), source.field_data_classifications[field]!])),
-    record_keys: key === "status" ? {
-      primary: { kind: "hash" },
-      alternates: { by_fleet: { kind: "hash_range", range_type: "String" } },
-    } : source.record_keys,
+    // The fleet bucket field is the alternate key. Records under one bucket come
+    // in the order of status, then display group, then the primary key (id).
+    ...(key === "status" ? {
+      field_keys: { [name("fleet_bucket")]: { alternate_key: { order_by: FLEET_ALTERNATE.rangeFields.slice(0, -1).map(name) } } },
+    } : {}),
   };
 }
 
 /** Local checksum of a published definition. It is not the wire address. */
 export function definitionIdentity(schema: SchemaDefinition): string {
   const fields = [...new Set(schema.fields)].sort().join(",");
-  return createHash("sha256").update(`app:${schema.owner_app_id}:${schema.descriptive_name}:${fields}:keys:${JSON.stringify(schema.record_keys)}`).digest("hex");
+  return createHash("sha256").update(`app:${schema.owner_app_id}:${schema.descriptive_name}:${fields}:keys:${JSON.stringify(schema.record_keys)}:field_keys:${JSON.stringify(schema.field_keys ?? {})}`).digest("hex");
 }
 
 export function wireFields(key: SchemaKey, fields: Record<string, string>): Record<string, string> {
