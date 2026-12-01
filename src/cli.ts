@@ -628,7 +628,7 @@ async function cmdPublishStatus(rest: string[]): Promise<number> {
     `${action} routines fleet status captured_at=${result.capturedAt} rows=${result.rows.length} run_summaries=${result.runSummaries.length}`,
   );
   console.log(
-    `schemas status=${result.schemaHashes.status} by_fleet=by_fleet run_summary=${result.schemaHashes.runSummaryV2} fleet_summary=${result.schemaHashes.fleetSummary}`,
+    `schemas status=${result.schemaHashes.status} run_summary=${result.schemaHashes.runSummaryV2} fleet_summary=${result.schemaHashes.fleetSummary}`,
   );
   return 0;
 }
