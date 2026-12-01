@@ -384,14 +384,16 @@ The JSON API (for scripting): `GET /api/routines`, `GET /api/routines/<id>/runs`
 The publisher uses three schema-owned record types:
 
 - `RoutineStatus` owns one status record for each routine identifier.
-- Its named `by_fleet` alternate key uses the existing fleet bucket and ordered status key.
+- Its field `fleet_bucket` is marked as an alternate key, ordered by `status` and then `group_id`. LastDB computes the entries from the record. A read names the field in `via`; a write sends no key value.
 - `RoutineRunSummaryV2` owns separate run records by routine identifier and run stamp.
 - `FleetSummary` owns the fleet counts and digest. The publisher writes this record last.
 
 Canonical field reuse supplies field definitions and types. Each schema owns its values.
 The publisher does not copy status payloads into a second fleet schema.
-The native status mutation updates the primary key and alternate key together.
-The 16 bucket keys and the status, display-group, identifier range order stay the same.
+The native status mutation updates the record and its alternate entries in one transaction.
+The 16 bucket values and the status, display-group, identifier order stay the same.
+A read through the marked field that LastDB is still filling is refused with `alternate key filling`; the client sends it again.
+Version 0.3.0 removed the named `by_fleet` key and marked the field in one schema update. On a database that holds `RoutineStatus` records the install changes no record: LastDB deletes the old entries and fills the key from the records. It needs a LastDB build with marked fields and a key change on a schema with records (EdgeVector/lastdb #2057, #2058 and #2059).
 
 The request flow is explicit:
 
@@ -418,7 +420,7 @@ The installer places the three schemas from `lastdb-app.json`. `init-status` rec
 The primary-reset restrictions remain in force. These commands do not authorize a primary change.
 
 `init-status` saves the three exact schema names. It does not contact LastDB.
-`lastdb-app.json` lists the same three definitions, with every field typed and explicit `record_keys`, because a registry app lists every schema it declares.
+`lastdb-app.json` lists the same three definitions, with every field typed, explicit `record_keys` and the `field_keys` marks, because a registry app lists every schema it declares.
 After a schema change, run `bun scripts/write-app-manifest.ts` to regenerate that list from `src/status-schema.ts`.
 Definitions must already exist in schema service under the registered app owner.
 Generic historical field names do not pass the current canonical-name policy.

@@ -1,6 +1,6 @@
 {
   "app_id": "routines",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "source": "https://github.com/EdgeVector/routines.git",
   "metadata": {
     "display_name": "routines",
@@ -22,12 +22,7 @@
         "primary": {
           "kind": "hash"
         },
-        "alternates": {
-          "by_fleet": {
-            "kind": "hash_range",
-            "range_type": "String"
-          }
-        }
+        "alternates": {}
       },
       "fields": [
         "routine_fleet_bucket_key",
@@ -210,6 +205,16 @@
         "routine_record_update_time_text": {
           "sensitivity_level": 0,
           "data_domain": "routines"
+        }
+      },
+      "field_keys": {
+        "routine_fleet_bucket_key": {
+          "alternate_key": {
+            "order_by": [
+              "routine_schedule_status_text",
+              "routine_display_group_identifier"
+            ]
+          }
         }
       }
     },
