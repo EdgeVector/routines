@@ -57,8 +57,6 @@ import { runRoutine } from "./runner.ts";
 import { startServer } from "./server.ts";
 import { loadProjectConfig } from "./project-config.ts";
 import { publishFleetStatus, readFleetStatus } from "./publish-status.ts";
-import { initializeStatusSchemas } from "./status-setup.ts";
-import { canonicalDefinition, SCHEMAS, type SchemaKey } from "./status-schema.ts";
 import { initRoutinesSentry } from "./observability.ts";
 import { runCapacityControllerTick } from "./capacity-runtime.ts";
 
@@ -86,7 +84,6 @@ Commands:
                               Exit 0. Best-effort; does not fail the caller.
   logs <id>                   show recent runs for a routine (--json, --path, --tail)
   publish-status              write slim fleet status records to LastDB (--json)
-  init-status                 record the exact fleet schema names for this home
   read-status                 read and validate the bounded fleet view (--json)
   hygiene                     mechanical cleanup (prune runs/memory, daemon check,
                               publish-status). No LLM. See --help notes below.
@@ -279,8 +276,6 @@ async function main(argv: string[]): Promise<number> {
       return cmdLogs(rest);
     case "publish-status":
       return await cmdPublishStatus(rest);
-    case "init-status":
-      return await cmdInitStatus(rest);
     case "read-status":
       return await cmdReadStatus(rest);
     case "hygiene":
@@ -577,19 +572,6 @@ function cmdAgentExecReportFailure(rest: string[]): number {
     quiet: true,
   });
   console.log(JSON.stringify(report, null, 2));
-  return 0;
-}
-
-async function cmdInitStatus(rest: string[]): Promise<number> {
-  const { values } = parseArgs({ args: rest, options: { json: { type: "boolean" }, "dry-run": { type: "boolean" } }, allowPositionals: false });
-  if (values["dry-run"]) {
-    for (const key of Object.keys(SCHEMAS) as SchemaKey[]) {
-      console.log(JSON.stringify({ schema: canonicalDefinition(key), mutation_mappers: {}, offer_to_shared_discovery: false }));
-    }
-    return 0;
-  }
-  const result = initializeStatusSchemas();
-  console.log(values.json ? JSON.stringify(result, null, 2) : "Fleet schemas are configured.");
   return 0;
 }
 

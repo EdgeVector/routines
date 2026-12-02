@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # routines CI gate — run by the GitHub Actions `gate` job (.github/workflows/ci-required.yml,
-# macos-latest) on every PR and push; the job `ci-required` that branch protection
+# macos-latest, 10 minutes) on every PR and push; the job `ci-required` that branch protection
 # requires needs it.
 #
 # Keep it cheap (seconds): it runs in a fresh clone per push. Written to be
@@ -41,6 +41,8 @@ for f in src/*.ts; do
   echo "bun build $f"
   bun build "$f" --target=bun --outfile=/dev/null
 done
+echo "bun build scripts/node-probe.ts"
+bun build scripts/node-probe.ts --target=bun --outfile=/dev/null
 
 # 2b. whole-program typecheck — per-file `bun build` misses cross-file type
 # errors (e.g. a call site missing a required field of another module's type).
@@ -57,12 +59,12 @@ fi
 echo "== lastdb-app.json alternate keys =="
 want_version=$(jq -r .version package.json)
 jq -e --arg version "$want_version" '
-  .app_id == "routines" and .version == $version
+  .app_id == "routines" and .version == $version and .dependencies == []
   and (.schemas | all(.record_keys.alternates == {}))
   and (.schemas[] | select(.name == "RoutineStatus") | .field_keys == {
         "routine_fleet_bucket_key": {"alternate_key": {"order_by": ["routine_schedule_status_text", "routine_display_group_identifier"]}}})
   and ([.schemas[] | select(.name != "RoutineStatus") | has("field_keys")] | any | not)
 ' lastdb-app.json >/dev/null || {
-  echo "lastdb-app.json: wrong version, a named alternate key, or the marked fields of RoutineStatus" >&2
+  echo "lastdb-app.json: wrong version, a missing "dependencies": [], a named alternate key, or the marked fields of RoutineStatus" >&2
   exit 1
 }

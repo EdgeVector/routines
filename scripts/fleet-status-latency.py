@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hosted-CI comparison of actual Routines commands and owned setup on the latest LastDB nightly."""
+"""Hosted-CI comparison of actual Routines commands on the latest LastDB nightly, on `lastdb dev` nodes."""
 import argparse
 import hashlib
 import json
@@ -8,12 +8,15 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote
+
+
+STATUS_SCHEMA = "routines/RoutineStatus"
 
 
 def require(ok, message):
@@ -25,73 +28,123 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+def file_hash(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def nightly_node(Node):
-    class NightlyNode(Node):
-        # The lastdb node helper accepts only its own "bench-<revision>" builds. A prebuilt nightly
-        # reports "<core>-nightly.<date>.g<oid9>", so this replaces that one check and keeps every
-        # other start step. Valid only with workers=0: start() skips its worker check after the error.
-        def start(self):
-            require(not self.workers, "The nightly start check does not verify a worker count")
-            try:
-                super().start()
-            except RuntimeError as error:
-                if "differs from the selected revision" not in str(error) or self.process is None or self.process.poll() is not None:
-                    raise
-            reported = json.dumps(json.loads((self.output / "version.json").read_text()))
-            require("-nightly." in reported and f".g{self.revision[:9]}" in reported,
-                "The actual daemon version is not the nightly of the selected revision")
-    return NightlyNode
+class Session:
+    """One `lastdb dev` session: one owner node in a working directory of its own.
+
+    Every call goes through the `lastdb` command or the SDK (scripts/node-probe.ts).
+    The session is keyed by the working directory and the name, so every call uses both.
+    """
+
+    def __init__(self, name, work, probe):
+        self.name, self.work, self.probe = name, work, probe
+        self.app_environment = None
+
+    def dev(self, *args, stdin=None, check=True, timeout=300):
+        result = subprocess.run(["lastdb", "dev", "--session", self.name, *args], cwd=self.work, input=stdin,
+            capture_output=True, text=True, timeout=timeout)
+        require(result.returncode == 0 or not check,
+            f"lastdb dev {args[0]} failed ({result.returncode}): {result.stderr.strip()[:2000]}")
+        return result
+
+    def status(self):
+        return json.loads(self.dev("status", "--json").stdout)["nodes"][0]
+
+    def up(self):
+        self.dev("up", "--json")
+        return self.wait_ready()
+
+    def wait_ready(self):
+        deadline = time.monotonic() + 120
+        while True:
+            node = self.status()
+            if node["running"] and node["ready"]:
+                self.app_environment = None
+                return node
+            require(time.monotonic() < deadline, "The node did not become ready")
+            time.sleep(0.5)
+
+    def install(self, checkout):
+        # Places the schemas and the grant of this checkout's manifest, as the installer does.
+        self.dev("install", "owner", str(checkout))
+
+    def stop(self):
+        self.dev("stop", "owner")
+
+    def start(self):
+        self.dev("start", "owner")
+        return self.wait_ready()
+
+    def down(self):
+        self.dev("down", "--delete", check=False)
+
+    def run(self, command, as_app=False, stdin=None, timeout=300, check=True):
+        flags = ["--as-app", "routines"] if as_app else []
+        return self.dev("exec", *flags, "owner", "--", *command, stdin=stdin, timeout=timeout, check=check)
+
+    def app_env(self):
+        # The environment `lastdb dev exec --as-app` gives an app: the app socket, the app id, its data directory.
+        # The timed commands run with it directly, so the latency does not include the `lastdb` wrapper.
+        if self.app_environment is None:
+            raw = self.run(["env", "-0"], as_app=True).stdout
+            pairs = (item.split("=", 1) for item in raw.split("\0") if "=" in item)
+            self.app_environment = {key: value for key, value in pairs if key.startswith("LASTDB_") or key == "TMPDIR"}
+            require("LASTDB_SOCKET_PATH" in self.app_environment and self.app_environment.get("LASTDB_APP") == "routines",
+                "lastdb dev exec --as-app did not give the app socket and the app id")
+        return self.app_environment
+
+    def lastdb_json(self, *command):
+        return json.loads(self.run(["lastdb", *command]).stdout)
+
+    def read(self, reads):
+        reply = self.run(["bun", str(self.probe), "read"], as_app=True, stdin=json.dumps(reads))
+        return json.loads(reply.stdout)
+
+    def schemas(self):
+        return json.loads(self.run(["bun", str(self.probe), "schemas"]).stdout)
 
 
-def finish_setup(node, output, cleanup):
+def validate_cleanup(receipt):
+    require(receipt.get("phase") == "complete" and receipt.get("complete") is True
+        and receipt.get("scope") == "already_deleted_records_in_active_main_and_cas_stores"
+        and receipt.get("backup_copies_excluded") is True
+        and receipt.get("live_cas_orphan_repair_included") is False
+        and receipt.get("last_error") is None, f"cleanup lacks a scoped completion receipt: {receipt}")
+    for name in ("main", "cas"):
+        state = receipt[name]
+        require(not (state["tiered_runs"] or state["merging_runs"] or state["held_retired_bytes"]),
+            f"cleanup completed with unfinished {name} work")
+        for measure in ("frontier", "generation"):
+            key = name + "_" + measure
+            require(receipt["completed_through"][key] >= receipt["target"][key], f"cleanup did not cover its {name} target")
+    require(receipt.get("request_id") and receipt.get("completed_at") is not None,
+        "cleanup lacks a durable request identity or completion time")
+
+
+def finish_setup(session, output):
     # Setup reclamation is a one-time cost, outside the steady-state requests.
-    flushed = node.call("/api/db/flush", {})[0]
-    require(flushed.get("durable") is True, "The app setup lacks a durable flush")
-    save(output / "setup-cleanup.json", cleanup.request_and_wait(node))
+    # Writes are on disk when the node answers, so no flush comes first.
+    receipt = session.lastdb_json("admin", "storage", "cleanup", "--wait", "--json")
+    validate_cleanup(receipt)
+    save(output / "setup-cleanup.json", receipt)
 
 
 def record_keys_for(entry):
-    # Current LastDB owned schemas take explicit record_keys. A pull-request-base
-    # manifest still has field-derived key and alternate_keys. Translate that
-    # shape so placement matches the installer. Product code does not declare.
-    existing = entry.get("record_keys")
-    if isinstance(existing, dict) and isinstance(existing.get("primary"), dict):
-        return {"primary": dict(existing["primary"]),
-            "alternates": {name: dict(value) for name, value in (existing.get("alternates") or {}).items()}}
-    key = entry.get("key") if isinstance(entry.get("key"), dict) else None
-    require(key is not None, "A manifest schema has no record_keys")
-    primary = {"kind": "hash_range", "range_type": "String"} if key.get("range_field") else {"kind": "hash"}
-    alternates = {name: {"kind": "hash_range", "range_type": "String"} for name in (entry.get("alternate_keys") or {})}
-    return {"primary": primary, "alternates": alternates}
+    keys = entry.get("record_keys")
+    require(isinstance(keys, dict) and isinstance(keys.get("primary"), dict), "A manifest schema has no record_keys")
+    return {"primary": dict(keys["primary"]), "alternates": {name: dict(value) for name, value in (keys.get("alternates") or {}).items()}}
 
 
 def fleet_via(contract):
-    # A manifest with marked fields reads through the field; a base arm from before the move names by_fleet.
-    status = contract["status"]
-    return status["field_map"]["fleet_bucket"] if status["definition"].get("field_keys") else "by_fleet"
-
-
-def place_app_schemas(node, checkout):
-    # The app no longer declares schemas. Place them the way the installer does,
-    # through the owner socket, from this arm's manifest.
-    manifest = json.loads((Path(checkout) / "lastdb-app.json").read_text())
-    app_id = manifest.get("app_id")
-    schemas = manifest.get("schemas")
-    require(app_id == "routines" and isinstance(schemas, list) and schemas, "lastdb-app.json does not list routines schemas")
-    for entry in schemas:
-        schema = dict(entry)
-        retention = schema.pop("retention", None)
-        schema.pop("key", None)
-        schema.pop("alternate_keys", None)
-        schema["record_keys"] = record_keys_for(entry)
-        body = {"app_id": app_id, "schema": schema}
-        if retention is not None:
-            body["retention"] = retention
-        node.call("/api/apps/declare-schema", body)
+    # Reads of the fleet view go through the marked field.
+    return contract["status"]["field_map"]["fleet_bucket"]
 
 
 def bound_schema(owned, runtime, definition):
@@ -104,13 +157,12 @@ def bound_schema(owned, runtime, definition):
     return matches[0]
 
 
-def installed_schemas(node, bindings, contract, output, phase):
-    # Schema listing rejects include_counts and no longer returns record totals.
-    directory = node.call("/api/schemas?include_full=true")[0]
+def installed_schemas(session, bindings, contract, output, phase):
+    directory = session.schemas()
     save(output / f"installed-{phase}.json", directory)
-    require(directory.get("ready") is True and directory.get("full_included") is True,
+    require(directory.get("ok") is True and isinstance(directory.get("schemas"), list),
         "The actual installed schema metadata is incomplete")
-    owned = {schema["name"]: schema for schema in directory.get("schemas", []) if schema.get("owner_app_id") == "routines"}
+    owned = {schema["name"]: schema for schema in directory["schemas"] if schema.get("owner_app_id") == "routines"}
     canonical = {key: bound_schema(owned, runtime, contract[key]["definition"]) for key, runtime in bindings.items() if runtime}
     expected = {key for key, runtime in bindings.items() if runtime}
     require(set(canonical) == expected, "The publisher's actual schema bindings are incomplete")
@@ -124,22 +176,23 @@ def installed_schemas(node, bindings, contract, output, phase):
             and set(schema.get("fields", [])) == set(definition["fields"])
             and all(schema.get(field) == definition[field] for field in ("field_types", "field_descriptions")),
             "An actual local definition differs from the published field definition")
-        require(not schema.get("transform_fields"), "A native runtime has transform fields")
     require(set(owned) == {schema["name"] for schema in canonical.values()}, "Setup retains an unexpected local schema")
-    field_keys = [field_key for schema in canonical.values() for field_key in schema.get("field_key_ids", {}).values()]
-    require(len(set(field_keys)) == len(field_keys), "Two native schemas share a field key")
 
 
-def cli(args, binary, node, home, verb, *flags, allow_failure=False):
+def cli(args, binary, session, arm_dir, home, verb, *flags, allow_failure=False):
     environment = {key: value for key, value in os.environ.items()
         if not key.startswith(("ROUTINES_", "LASTDB", "FOLD", "SENTRY", "OBS_", "OTEL_"))
         and key not in ("GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")}
-    absent = node.root / "posture-dependency-absent"
+    absent = arm_dir / "posture-dependency-absent"
     require(not absent.exists(), "The explicitly absent posture dependency unexpectedly exists")
-    trace = node.output / "read-pages.jsonl"
+    output = args.current_output
+    trace = output / "read-pages.jsonl"
     trace_offset = trace.stat().st_size if trace.exists() else 0
     call_id = f"{verb}-{time.perf_counter_ns()}"
-    environment.update(ROUTINES_HOME=str(home), ROUTINES_LASTDB_SOCKET=str(node.socket),
+    # The app socket, the app id and the app data directory are what `lastdb dev exec --as-app` gives the app.
+    # HOME is a directory of the arm, so a run never writes the heartbeat log of the machine.
+    environment.update(session.app_env())
+    environment.update(HOME=str(arm_dir / "home"), ROUTINES_HOME=str(home),
         ROUTINES_STATUS_SCHEMA_CONFIG=str(home / "state/status-schemas.json"),
         ROUTINES_SITUATIONS_CLI=str(absent), LASTDB_SUPPRESS_RECOVERY_PHRASE="1",
         ROUTINES_STATUS_READ_TRACE_FILE=str(trace), ROUTINES_STATUS_READ_TRACE_ID=call_id)
@@ -153,49 +206,45 @@ def cli(args, binary, node, home, verb, *flags, allow_failure=False):
             stream.seek(trace_offset)
             pages = [json.loads(line) for line in stream if line.strip()]
         require(all(page["call_id"] == call_id for page in pages), "The actual per-page evidence belongs to another CLI call")
-    with (node.output / "commands.jsonl").open("a") as stream:
+    with (output / "commands.jsonl").open("a") as stream:
         stream.write(json.dumps({"verb": verb, "call_id": call_id, "elapsed_ms": elapsed, "exit_code": result.returncode,
             "hash_pages": len(pages), "continued_hash_pages": sum(page["cursor"] is not None or page["offset"] != 0 for page in pages),
             "page_statuses": sorted({page["status"] for page in pages if isinstance(page["status"], int)}),
             "pages_without_status": sum(page["status"] is None for page in pages)}) + "\n")
     if result.returncode:
-        (node.output / f"failed-{verb}.stderr").write_text(result.stderr[:65536])
+        (output / f"failed-{verb}.stderr").write_text(result.stderr[:65536])
         if verb == "read-status":
-            # Repeat only the actual failed read on the same owned live node.
+            # Repeat only the actual failed read on the same live node, through the SDK.
             # Keep its real batch item statuses before normal cleanup; no data changes.
             try:
-                configured = json.loads((home / "state/status-schemas.json").read_text())
                 limit = max(1, min(128, 5000 // (16 * (1 + 2 * len(args.contract["status"]["definition"]["fields"])))))
-                reads = [{"schema": configured["schemas"]["status"]["runtime"],
+                reads = [{"schema": STATUS_SCHEMA,
                     "range": {"hash": f"routines#{bucket:02x}"},
                     "via": fleet_via(args.contract), "limit": limit} for bucket in range(16)]
-                save(node.output / "failed-native-read.json", {"reads": reads, "actual_reply": node.call("/v1/read", {"reads": reads})[0]})
-                save(node.output / "failed-read-node-status.json", node.call("/api/status")[0])
+                save(output / "failed-native-read.json", {"reads": reads, "actual_reply": session.read(reads)})
+                save(output / "failed-read-node-status.json", session.lastdb_json("status", "--json"))
             except Exception as error:
-                save(node.output / "failed-native-read-diagnostic.json", {"error": str(error)})
+                save(output / "failed-native-read-diagnostic.json", {"error": str(error)})
     require(result.returncode == 0 or allow_failure, f"Actual Routines {verb} failed; see its retained error")
     return result, elapsed
 
 
-def call_json(args, binary, node, home, verb, *flags):
-    result, elapsed = cli(args, binary, node, home, verb, *flags, "--json")
+def call_json(args, binary, session, arm_dir, home, verb, *flags):
+    result, elapsed = cli(args, binary, session, arm_dir, home, verb, *flags, "--json")
     return json.loads(result.stdout), elapsed
 
 
-def cloud_off(node, phase):
-    # Explicit off is GET /api/status cloud_sync: no connection, no accepted-write capture, no transfer.
-    body = node.call("/api/status")[0]
-    reported = body.get("status") if isinstance(body, dict) else None
+def cloud_off(session, output, phase):
+    # Explicit off is `lastdb status --json` cloud_sync: no connection, no payment hold, no error, no cloud environment.
+    reported = session.lastdb_json("status", "--json")
     status = reported.get("cloud_sync") if isinstance(reported, dict) else None
     require(isinstance(status, dict)
         and status.get("connected") is False
-        and status.get("captures_accepted") is False
         and status.get("payment_hold") is False
         and status.get("last_error") is None
-        and status.get("environment") is None
-        and status.get("databases") == {},
+        and status.get("environment") is None,
         "Cloud sync is not explicitly off; no app operations continue")
-    save(node.output / f"cloud-off-{phase}.json", status)
+    save(output / f"cloud-off-{phase}.json", status)
 
 
 def registry(home, records):
@@ -271,9 +320,8 @@ def stored_key_fields(key, contract):
     return required, hash_wire, range_wire
 
 
-def read_pages(node, reads):
-    reply = node.call("/v1/read", {"reads": reads})[0]
-    results = reply.get("results")
+def read_pages(session, reads):
+    results = session.read(reads)
     require(isinstance(results, list) and len(results) == len(reads), "The record read batch is incomplete")
     for result in results:
         require(isinstance(result, dict) and not result.get("error")
@@ -289,17 +337,17 @@ def read_pages(node, reads):
     return results
 
 
-def snapshot(node, bindings, contract, coordinates):
+def snapshot(session, output, bindings, contract, coordinates):
     reads = [{"schema": bindings[key], "key": {"hash": address, "range": range_value}, "limit": 2}
              for key, address, range_value in coordinates]
     observed = {}
     for start in range(0, len(reads), 64):
         batch = reads[start:start + 64]
-        for offset, item in enumerate(read_pages(node, batch)):
+        for offset, item in enumerate(read_pages(session, batch)):
             key, address, range_value = coordinates[start + offset]
             if item["next_cursor"] is not None or len(item["records"]) > 1:
                 # Keep the node's answer. Without it the failure names no cause.
-                save(node.output / "failed-known-key-snapshot.json", {"coordinate": [key, address, range_value],
+                save(output / "failed-known-key-snapshot.json", {"coordinate": [key, address, range_value],
                     "read": batch[offset], "actual_result": item})
                 raise RuntimeError("A known-key snapshot is unresolved or ambiguous; see failed-known-key-snapshot.json")
             identity = json.dumps([key, address, range_value])
@@ -311,7 +359,7 @@ def snapshot(node, bindings, contract, coordinates):
             declared, present = set(contract[key]["definition"]["fields"]), set(row["record"])
             required, hash_wire, range_wire = stored_key_fields(key, contract)
             if not required <= present or not present <= declared:
-                save(node.output / "failed-known-key-snapshot.json", {"coordinate": [key, address, range_value],
+                save(output / "failed-known-key-snapshot.json", {"coordinate": [key, address, range_value],
                     "read": batch[offset], "actual_result": item,
                     "missing_required_fields": sorted(required - present), "unexpected_fields": sorted(present - declared)})
                 raise RuntimeError(f"Actual {key} record lacks required key fields or returns undeclared fields; see failed-known-key-snapshot.json")
@@ -341,7 +389,7 @@ def field_volume(observed, contract):
     return volume
 
 
-def native_pages(node, binding, contract, expected_rows):
+def native_pages(session, binding, contract, expected_rows):
     names = contract["status"]["field_map"]
     observed = []
     pending = [{"hash": f"routines#{bucket:02x}", "cursor": None, "previous": None, "seen": set()} for bucket in range(16)]
@@ -349,7 +397,7 @@ def native_pages(node, binding, contract, expected_rows):
         reads = [{"schema": binding, "range": {"hash": state["hash"]}, "via": fleet_via(contract), "limit": 7,
                   **({"cursor": state["cursor"]} if state["cursor"] is not None else {})} for state in pending]
         remaining = []
-        for state, reply in zip(pending, read_pages(node, reads)):
+        for state, reply in zip(pending, read_pages(session, reads)):
             for row in reply["records"]:
                 values = {local: unwrapped(row["record"][wire]) for local, wire in names.items()}
                 require(row["key"] == {"hash": values["id"], "range": None}
@@ -373,129 +421,129 @@ def native_pages(node, binding, contract, expected_rows):
     return {"logical_records": len(observed), "field_values": sum(len(row) for row in observed), "value_bytes": sum(len(value.encode()) for row in observed for value in row.values())}
 
 
-def measure(args, binary, node, home, expected):
+def measure(args, binary, session, arm_dir, home, expected):
     samples = {"publish_unchanged": [], "read_complete": [], "publish_changed": []}
     for _ in range(args.samples):
-        value, elapsed = call_json(args, binary, node, home, "publish-status")
+        value, elapsed = call_json(args, binary, session, arm_dir, home, "publish-status")
         publication(value, expected)
         samples["publish_unchanged"].append(elapsed)
-        value, elapsed = call_json(args, binary, node, home, "read-status")
+        value, elapsed = call_json(args, binary, session, arm_dir, home, "read-status")
         rows = view(value, expected)
         samples["read_complete"].append(elapsed)
     changed = sorted(expected)[0]
     for index in range(args.samples):
-        cli(args, binary, node, home, "pause" if index % 2 == 0 else "resume", changed)
-        value, elapsed = call_json(args, binary, node, home, "publish-status")
+        cli(args, binary, session, arm_dir, home, "pause" if index % 2 == 0 else "resume", changed)
+        value, elapsed = call_json(args, binary, session, arm_dir, home, "publish-status")
         publication(value, expected)
         samples["publish_changed"].append(elapsed)
-        value, _ = call_json(args, binary, node, home, "read-status")
+        value, _ = call_json(args, binary, session, arm_dir, home, "read-status")
         rows = view(value, expected)
         require(next(row for row in rows if row["id"] == changed)["status"] == ("paused" if index % 2 == 0 else "active"),
             "A primary mutation did not update its fleet address")
     return samples, rows
 
 
-def arm(args, Node, finish_setup, contract, label, pair):
+def arm(args, contract, label, pair):
     output = args.output / f"pair-{pair}-{label}"
     output.mkdir()
     args.contract = contract
     binary = args.control_binary if label == "control" else args.candidate_binary
-    node = Node(args.daemon, args.daemon_revision, output, temporary_directory=Path(os.environ["RUNNER_TEMP"]).resolve(),
-        environment={"ENVIRONMENT": args.schema_environment, "EXEMEM_ENV": args.schema_environment,
-            "LASTDB_SELF_METRICS_TO_DB": "false", "LASTDB_BYTE_BACKUP_V2_ENABLED": "false", "LASTDB_TTL_SWEEP": "0"})
+    # One session for each arm. `before` is the pull request base, `after` the candidate.
+    session = Session(f"{'before' if label == 'control' else 'after'}-{pair}", args.work, args.candidate / "scripts/node-probe.ts")
+    # The arm's own directories: the registry, the runs and a home for the command.
+    arm_dir = args.work / f"arm-{pair}-{label}"
+    (arm_dir / "home").mkdir(parents=True)
+    args.current_output = output
     try:
-        node.start()
-        version_body = node.call("/api/version")[0]
-        args.node_api_version = version_body.get("api_version") if isinstance(version_body, dict) else None
-        require(isinstance(args.node_api_version, int) and args.node_api_version >= 40,
-            "The hosted operation requires the API 40 batched record contract")
-        cloud_off(node, "start")
-        place_app_schemas(node, args.control if label == "control" else args.candidate)
-        home = node.root / "routines"
+        node = session.up()
+        args.node_build = node["build"]
+        require("-nightly." in str(node["build"]) and f".g{args.daemon_revision[:9]}" in str(node["build"]),
+            "The actual daemon version is not the nightly of the selected revision")
+        cloud_off(session, output, "start")
+        # The installer's two steps from this arm's own checkout: place its schemas, register its access.
+        session.install(args.control if label == "control" else args.candidate)
+        home = arm_dir / "routines"
         expected = registry(home, args.records)
         setup = binary
-        installed, _ = call_json(args, setup, node, home, "init-status")
-        require(set(installed["schemas"]) == {"status", "runSummaryV2", "fleetSummary"},
-            "Fresh setup created a duplicate record type")
         # Run real checksum routines. These completed histories come from the
         # product runner, never handcrafted run metadata or collector responses.
         for identifier in sorted(expected)[:4]:
-            cli(args, setup, node, home, "run", identifier, "--quiet")
-        published, _ = call_json(args, setup, node, home, "publish-status")
+            cli(args, setup, session, arm_dir, home, "run", identifier, "--quiet")
+        published, _ = call_json(args, setup, session, arm_dir, home, "publish-status")
         save(output / "publication.json", published)
         publication(published, expected)
-        read, _ = call_json(args, setup, node, home, "read-status")
+        read, _ = call_json(args, setup, session, arm_dir, home, "read-status")
         rows = view(read, expected)
         bindings = published["schemaHashes"]
-        installed_schemas(node, bindings, contract, output, "published")
+        installed_schemas(session, bindings, contract, output, "published")
         histories = run_keys(home)
         coordinates = [("status", identifier, None) for identifier in sorted(expected)]
         coordinates += [("fleetSummary", "routines", None)]
         coordinates += [("runSummaryV2", identifier, stamp) for identifier, stamp in histories]
-        before = snapshot(node, bindings, contract, coordinates)
+        before = snapshot(session, output, bindings, contract, coordinates)
         require(all(value is not None for value in before.values()), "An actual published record is absent before reopen")
         save(output / "before-records.json", before)
         save(output / "before-field-volume.json", field_volume(before, contract))
-        finish_setup(node, output)
-        cloud_off(node, "before-reopen")
-        node.stop()
-        node.start()
-        cloud_off(node, "reopened")
-        reopened = snapshot(node, bindings, contract, coordinates)
+        finish_setup(session, output)
+        cloud_off(session, output, "before-reopen")
+        session.stop()
+        session.start()
+        cloud_off(session, output, "reopened")
+        reopened = snapshot(session, output, bindings, contract, coordinates)
         require(reopened == before, "The actual reopen changed values, record metadata, or membership")
         save(output / "reopened-records.json", reopened)
         # Normal publication refreshes the digest marker once before any timed native reader request.
-        published, _ = call_json(args, binary, node, home, "publish-status")
+        published, _ = call_json(args, binary, session, arm_dir, home, "publish-status")
         publication(published, expected)
-        samples, rows = measure(args, binary, node, home, expected)
+        samples, rows = measure(args, binary, session, arm_dir, home, expected)
         changed = sorted(expected)[0]
-        volume = native_pages(node, bindings["status"], contract, rows)
+        volume = native_pages(session, bindings["status"], contract, rows)
         removed = changed
         (home / "registry" / f"{removed}.toml").unlink()
         expected.remove(removed)
-        value, _ = call_json(args, binary, node, home, "publish-status")
+        value, _ = call_json(args, binary, session, arm_dir, home, "publish-status")
         publication(value, expected)
-        value, _ = call_json(args, binary, node, home, "read-status")
+        value, _ = call_json(args, binary, session, arm_dir, home, "read-status")
         rows = view(value, expected)
-        require(snapshot(node, bindings, contract, [("status", removed, None)])[json.dumps(["status", removed, None])] is None,
+        require(snapshot(session, output, bindings, contract, [("status", removed, None)])[json.dumps(["status", removed, None])] is None,
             "A normal stale primary deletion left the record visible")
-        native_pages(node, bindings["status"], contract, rows)
+        native_pages(session, bindings["status"], contract, rows)
         removed_runs = [("runSummaryV2", identifier, stamp) for identifier, stamp in histories if identifier == removed]
-        require(snapshot(node, bindings, contract, removed_runs) == {key: before[key] for key in
+        require(snapshot(session, output, bindings, contract, removed_runs) == {key: before[key] for key in
             (json.dumps([kind, identifier, stamp]) for kind, identifier, stamp in removed_runs)},
             "A status deletion changed the separate retained run records")
         changed = sorted(expected)[0]
         # Exercise the unchanged default retention policy through actual runs.
         for _ in range(101):
-            cli(args, binary, node, home, "run", changed, "--quiet")
+            cli(args, binary, session, arm_dir, home, "run", changed, "--quiet")
         all_runs = run_keys(home)
-        value, _ = call_json(args, binary, node, home, "publish-status", "--runs", "200")
+        value, _ = call_json(args, binary, session, arm_dir, home, "publish-status", "--runs", "200")
         publication(value, expected)
         selected = [(identifier, stamp) for identifier, stamp in all_runs if identifier == changed]
         require(len(selected) >= 102, "The real run history does not cross the default retention bound")
-        retained = snapshot(node, bindings, contract, [("runSummaryV2", identifier, stamp) for identifier, stamp in selected])
+        retained = snapshot(session, output, bindings, contract, [("runSummaryV2", identifier, stamp) for identifier, stamp in selected])
         expected_stamps = {stamp for _, stamp in selected[-100:]}
         require(all((value is not None) == (json.loads(key)[2] in expected_stamps) for key, value in retained.items()),
             "The actual run-retention result differs from its 100-record bound")
-        cloud_off(node, "final")
-        finish_setup(node, output)
-        node.stop()
-        node.start()
-        cloud_off(node, "final-reopen")
-        value, _ = call_json(args, binary, node, home, "read-status")
+        cloud_off(session, output, "final")
+        finish_setup(session, output)
+        session.stop()
+        session.start()
+        cloud_off(session, output, "final-reopen")
+        value, _ = call_json(args, binary, session, arm_dir, home, "read-status")
         view(value, expected)
-        require(snapshot(node, bindings, contract, [("runSummaryV2", identifier, stamp) for identifier, stamp in selected]) == retained,
+        require(snapshot(session, output, bindings, contract, [("runSummaryV2", identifier, stamp) for identifier, stamp in selected]) == retained,
             "Run-retention values or record metadata differ after the second actual reopen")
         save(output / "retention-records.json", retained)
         save(output / "samples.json", samples)
         result = {"label": label, "pair": pair, "samples": samples, "volume": volume,
             "initial_logical_records": len(before), "posture": "unknown: real ENOENT from explicit absent dependency",
-            "cloud_sync": "off at every phase", "owned_setup": True, "node_api_version": args.node_api_version,
+            "cloud_sync": "off at every phase", "owned_setup": True, "node_build": args.node_build,
             "current_status_primary_and_alternate_delete": True, "actual_run_retention_and_reopen": True}
         save(output / "result.json", result)
         return result
     finally:
-        node.close()
+        session.down()
 
 
 def percentile(values, fraction):
@@ -505,36 +553,33 @@ def percentile(values, fraction):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("candidate", "control", "control-binary", "candidate-binary", "daemon", "lastdb-source", "output"):
+    for name in ("candidate", "control", "control-binary", "candidate-binary", "work", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("candidate-revision", "control-revision", "daemon-revision"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--records", type=int, default=256)
     parser.add_argument("--samples", type=int, default=20)
-    parser.add_argument("--schema-environment", choices=("dev", "prod"), required=True)
     args = parser.parse_args()
     require(os.environ.get("GITHUB_ACTIONS") == "true", "This operational comparison runs only in hosted CI")
     require(128 <= args.records <= 4096 and 16 <= args.samples <= 100, "The comparison volume or sample count is outside its finite bound")
     args.output.mkdir(parents=True)
-    # Receipt checks are the local scripts/cleanup.py. The node helper still comes from the nightly.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    sys.path.insert(1, str(args.lastdb_source / "scripts/benchmarks"))
-    from node import Node, file_hash
-    import cleanup
-    Node = nightly_node(Node)
+    # Every `lastdb dev` call of this run uses this one working directory: a session is keyed by it and its name.
+    args.work.mkdir(parents=True)
+    lastdb = shutil.which("lastdb")
+    require(lastdb is not None, "The lastdb command is not on PATH")
     source = '''import {SCHEMAS,canonicalDefinition,definitionIdentity,fieldRules} from "./src/status-schema.ts";
 console.log(JSON.stringify(Object.fromEntries(Object.keys(SCHEMAS).map(key=>[key,{identity:definitionIdentity(canonicalDefinition(key)),definition:canonicalDefinition(key),field_map:Object.fromEntries(Object.entries(fieldRules(key)).map(([field,[name]])=>[field,name]))}]))));'''
     contracts = {label: json.loads(subprocess.check_output(["bun", "--eval", source], cwd=checkout, text=True))
         for label, checkout in (("candidate", args.candidate), ("control", args.control))}
-    summary = {"complete": False, "schema_environment": args.schema_environment, "candidate_revision": args.candidate_revision,
+    summary = {"complete": False, "candidate_revision": args.candidate_revision,
         "control_revision": args.control_revision, "daemon_revision": args.daemon_revision,
         "records": args.records, "samples_per_operation_per_arm": args.samples,
         "scope": "publication/lookup with the real posture dependency absent; PR-base control; no generic-field migration proof",
-        "program_sha256": {key: file_hash(getattr(args, key)) for key in ("control_binary", "candidate_binary", "daemon")}, "arms": []}
+        "program_sha256": {**{key: file_hash(getattr(args, key)) for key in ("control_binary", "candidate_binary")}, "lastdb": file_hash(Path(lastdb))}, "arms": []}
     try:
         for pair, order in enumerate((("control", "candidate"), ("candidate", "control"))):
             for label in order:
-                summary["arms"].append(arm(args, Node, lambda node, output: finish_setup(node, output, cleanup), contracts[label], label, pair))
+                summary["arms"].append(arm(args, contracts[label], label, pair))
         rows = []
         for operation in ("publish_unchanged", "read_complete", "publish_changed"):
             before = [arm for arm in summary["arms"] if arm["label"] == "control"]
@@ -545,9 +590,9 @@ console.log(JSON.stringify(Object.fromEntries(Object.keys(SCHEMAS).map(key=>[key
                 new = statistics.median(percentile(arm["samples"][operation], fraction) for arm in after)
                 rows.append({"operation": operation, "percentile": name, "before_ms": old, "after_ms": new, "change_percent": (new / old - 1) * 100})
         summary["rows"], summary["complete"] = rows, True
-        lines = ["## Routines publication and lookup latency", "", f"Schema service environment: {args.schema_environment}.", "", summary["scope"], "",
-            "Both balanced orders passed actual CLI operations. Cloud sync stayed off.",
-            f"Every arm ran on the latest prebuilt LastDB nightly (source {args.daemon_revision}).",
+        lines = ["## Routines publication and lookup latency", "", summary["scope"], "",
+            "Both balanced orders passed actual CLI operations on `lastdb dev` nodes, one fresh node for each arm. Cloud sync stayed off.",
+            f"Every arm ran on the latest prebuilt LastDB nightly (source {args.daemon_revision}, build {args.node_build}).",
             "The control is the pull request base. Both arms run owned setup and native fleet reads.",
             "Both arms use the same optional page trace. Latency includes the trace cost and every cursor page.",
             "read-pages.jsonl retains actual page statuses/selectors/cursors; commands.jsonl links each CLI call to its page count and elapsed time.",
@@ -558,8 +603,8 @@ console.log(JSON.stringify(Object.fromEntries(Object.keys(SCHEMAS).map(key=>[key
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
             stream.write("\n".join(lines) + "\n")
     finally:
-        if getattr(args, "node_api_version", None) is not None:
-            summary["node_api_version"] = args.node_api_version
+        if getattr(args, "node_build", None) is not None:
+            summary["node_build"] = args.node_build
         save(args.output / "comparison.json", summary)
 
 

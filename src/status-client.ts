@@ -1,8 +1,6 @@
 /** Fleet records go through the LastDB app API. */
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { writeFileSync } from "node:fs";
-import { AppApiError, LastDbClient, TransportError, UnexpectedResponseError, udsTransport, type ErrorEnvelope, type FieldValues, type ReadItem, type ReadResult, type Record as SdkRecord, type WriteItem } from "@lastdb/app-sdk";
+import { AppApiError, TransportError, UnexpectedResponseError, connect, isKeyFilling, type ErrorEnvelope, type FieldValues, type LastDbClient, type ReadItem, type ReadResult, type Record as SdkRecord, type WriteItem } from "@lastdb/app-sdk";
 import { FLEET_ALTERNATE, SCHEMA_NAMES, fieldRules, SCHEMAS, localFields, wireFields, type SchemaKey } from "./status-schema.ts";
 
 export type FieldMap = Record<string, string>;
@@ -22,10 +20,8 @@ export class LastDbPublishError extends Error {
   readonly name = "LastDbPublishError";
   constructor(readonly code: string, message: string, readonly response?: { status: number; body: unknown }) { super(message); }
 }
-export type LastDbClientOptions = { socketPath?: string };
 const BATCH_SIZE = 64;
 const READ_WORK_KEYS = 10_000;
-const KEY_FILLING = "alternate key filling";
 const FILLING_ATTEMPTS = 8;
 const REQUEST_TIMEOUT_MS = 120_000;
 
@@ -45,11 +41,6 @@ function hashReadPageLimit(reads: readonly HashRead[]): number {
 
 function defaultProfiles(): Record<string, SchemaProfile> {
   return Object.fromEntries((Object.keys(SCHEMA_NAMES) as SchemaKey[]).map((key) => [SCHEMA_NAMES[key], { key, canonical: true }]));
-}
-
-function socketPath(opts: LastDbClientOptions): string {
-  return opts.socketPath || process.env.ROUTINES_LASTDB_SOCKET || process.env.LASTDB_SOCKET_PATH || process.env.FOLDDB_SOCKET_PATH ||
-    join(process.env.LASTDB_HOME || join(homedir(), ".lastdb"), "data", "folddb.sock");
 }
 
 function mapSdkError(error: unknown): LastDbPublishError {
@@ -78,8 +69,13 @@ function isReadError(result: ReadResult): result is ErrorEnvelope {
   return "error" in result;
 }
 
-export function newLastDbPublisherClient(opts: LastDbClientOptions = {}): LastDbPublisherClient {
-  const db = new LastDbClient("routines", udsTransport(socketPath(opts), { "X-LastDB-Client": "routines" }, { timeoutMs: REQUEST_TIMEOUT_MS }));
+export function newLastDbPublisherClient(): LastDbPublisherClient {
+  // The SDK finds the socket: LASTDB_SOCKET_PATH (the launcher's app socket), then FOLDDB_SOCKET_PATH,
+  // then the node's socket under LASTDB_HOME. It sends X-LastDB-Client from the app id and X-LastDB-App from LASTDB_APP.
+  // The app socket has no /api/version, and this client never made that check, so it stays off.
+  let opened: Promise<LastDbClient> | undefined;
+  const open = (): Promise<LastDbClient> => (opened ??= connect({ appId: "routines", requireApiVersion: 0, timeoutMs: REQUEST_TIMEOUT_MS })
+    .catch((error: unknown) => { opened = undefined; throw mapSdkError(error); }));
   let profiles = defaultProfiles();
   const selected = (schema: string) => {
     const profile = profiles[schema];
@@ -92,16 +88,15 @@ export function newLastDbPublisherClient(opts: LastDbClientOptions = {}): LastDb
     return profile.canonical ? localFields(profile.key, fields) : fields;
   };
   // A read through a marked field that LastDB is still filling waits on the
-  // node, then is refused with this text. The read is sent again.
-  const filling = (text: string) => text.toLowerCase().includes(KEY_FILLING);
+  // node, then is refused with the code `key_filling`. The read is sent again.
   const readBatch = async (reads: ReadItem[]) => {
     for (let attempt = 1; ; attempt++) {
       try {
-        const results = await db.read(reads);
-        const refused = results.some((result) => isReadError(result) && filling(result.error.message));
+        const results = await (await open()).read(reads);
+        const refused = results.some((result) => isReadError(result) && isKeyFilling(result));
         if (!refused || attempt >= FILLING_ATTEMPTS) return results;
       } catch (error) {
-        if (!(error instanceof Error && filling(error.message)) || attempt >= FILLING_ATTEMPTS) throw mapSdkError(error);
+        if (!isKeyFilling(error) || attempt >= FILLING_ATTEMPTS) throw mapSdkError(error);
       }
       await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
     }
@@ -179,8 +174,11 @@ export function newLastDbPublisherClient(opts: LastDbClientOptions = {}): LastDb
   const mutate = async (mutations: Mutation[]) => {
     for (let start = 0; start < mutations.length; start += BATCH_SIZE) {
       const batch = mutations.slice(start, start + BATCH_SIZE).map((mutation) => appMutation(selected(mutation.schemaHash), mutation));
-      try { await db.write(batch); }
+      let written;
+      try { written = await (await open()).write(batch); }
       catch (error) { throw mapSdkError(error); }
+      // A node whose key may only propose answers `pending`: the records have not changed yet.
+      if (written.status !== "applied") throw new LastDbPublishError("write_pending", "LastDB took the fleet write as a proposal; the records have not changed yet.");
     }
   };
   return {

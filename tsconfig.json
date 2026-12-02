@@ -9,11 +9,7 @@
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
-    "types": ["bun"],
-    "baseUrl": ".",
-    "paths": {
-      "@lastdb/app-sdk": ["./vendor/lastdb-app-sdk"]
-    }
+    "types": ["bun"]
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "scripts/node-probe.ts"]
 }
