@@ -231,7 +231,6 @@ routines pause|resume <id>    # toggle status
 routines route <id> --harness codex --model gpt-5.5
 routines route <id> --harness grok --model grok-4.5
 routines logs <id>            # recent runs (--path, --tail, --json)
-routines init-status          # record the exact fleet schema names for this home
 routines publish-status       # publish slim fleet status + recent run summaries to LastDB
 routines read-status          # read and validate the bounded fleet view
 routines hygiene              # mechanical cleanup (prune runs/memory, daemon check, publish)
@@ -392,7 +391,8 @@ Canonical field reuse supplies field definitions and types. Each schema owns its
 The publisher does not copy status payloads into a second fleet schema.
 The native status mutation updates the record and its alternate entries in one transaction.
 The 16 bucket values and the status, display-group, identifier order stay the same.
-A read through the marked field that LastDB is still filling is refused with `alternate key filling`; the client sends it again.
+A read through the marked field that LastDB is still filling is refused with the code `key_filling` (the SDK's `isKeyFilling()`); the client sends it again.
+Version 0.4.0 takes `@lastdb/app-sdk` as a normal dependency (version in `package.json`, no vendored copy), finds the node's socket through the SDK, and has no `init-status` command (it only wrote a local file that nothing read).
 Version 0.3.0 removed the named `by_fleet` key and marked the field in one schema update. On a database that holds `RoutineStatus` records the install changes no record: LastDB deletes the old entries and fills the key from the records. It needs a LastDB build with marked fields and a key change on a schema with records (EdgeVector/lastdb #2057, #2058 and #2059).
 
 The request flow is explicit:
@@ -416,10 +416,9 @@ The fleet summary has a 4096-byte cap.
 ### Setup
 
 The release has no value conversion.
-The installer places the three schemas from `lastdb-app.json`. `init-status` records those exact names in the local config and does not declare schemas.
+The installer places the three schemas from `lastdb-app.json`. The app never declares schemas.
 The primary-reset restrictions remain in force. These commands do not authorize a primary change.
 
-`init-status` saves the three exact schema names. It does not contact LastDB.
 `lastdb-app.json` lists the same three definitions, with every field typed, explicit `record_keys` and the `field_keys` marks, because a registry app lists every schema it declares.
 After a schema change, run `bun scripts/write-app-manifest.ts` to regenerate that list from `src/status-schema.ts`.
 Definitions must already exist in schema service under the registered app owner.
@@ -427,21 +426,25 @@ Generic historical field names do not pass the current canonical-name policy.
 The source declares precise canonical names and preserves the original String field types.
 
 ```sh
-routines init-status --dry-run --json    # export the three published definitions, without a node request
-routines init-status --json              # record the exact schema names
 routines publish-status --json
 routines read-status --json
 ```
 
-`ROUTINES_STATUS_SCHEMA_CONFIG` selects the config path.
+`ROUTINES_STATUS_SCHEMA_CONFIG` selects the path of the fleet config lock.
 The default is `$ROUTINES_HOME/state/status-schemas.json` (`~/.routines` when `ROUTINES_HOME` is unset).
+
+The app finds the node through the SDK: `LASTDB_SOCKET_PATH` (the launcher sets it to the app socket), else `FOLDDB_SOCKET_PATH`, else the node's socket under `LASTDB_HOME` (default `~/.lastdb`).
+The SDK sends `X-LastDB-Client: routines`, and `X-LastDB-App` when `LASTDB_APP` is set. A direct run (the daemon, the web page, hygiene) leaves it unset and uses the owner socket.
 
 ### Validation scope
 
 Source syntax and type checks do not prove the running app.
 The required merge checks are `ci-required` and `generated-evidence`.
-The latency workflow compares this change with the pull request base on the latest LastDB nightly.
-That comparison is not a required check. The harness places each arm's manifest schemas on the owner socket before the app runs, because the app no longer declares schemas.
+`ci-required` includes `node-proof`: a `lastdb dev` node, this checkout installed on it, the manifest's install steps (prepare, then probe) in a clean clone, and `scripts/check-on-node.sh`, which writes and reads the fleet status through `publish-status` and `read-status` and compares the output.
+It includes `app-ci-rules`, the EdgeVector lint of the three app rules (the SDK is a dependency, the SDK finds the socket, app CI starts nodes with `lastdb dev`).
+The latency workflow compares this change with the pull request base on the latest LastDB nightly. Each arm is a fresh `lastdb dev` node (sessions `before-N` and `after-N`) with that arm's own checkout installed on it by `lastdb dev install`.
+The harness reads records back through the SDK (`scripts/node-probe.ts`) and node state through `lastdb status --json`, and cleans with `lastdb admin storage cleanup`.
+The workflow keeps its `benchmark-complete` check: every arm and operation must pass, and the artifact must be verified.
 A comparison with an absent posture dependency must retain the real ENOENT error and unknown posture in both arms.
 Such a result measures publication and lookup latency with that dependency absent.
 It does not prove nominal live posture collection, and no posture gate is changed.

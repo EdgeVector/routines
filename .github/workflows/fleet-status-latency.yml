@@ -3,12 +3,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      schema_environment:
-        type: choice
-        options: [dev, prod]
-        default: dev
-        required: true
 permissions:
   contents: read
   actions: read
@@ -22,13 +16,13 @@ env:
   # Every arm runs on the latest prebuilt lastdb nightly (Tom, 2026-11-03): the comparison
   # that matters here is the old app against the new app on the latest LastDB.
   # Daemon-against-daemon comparisons belong in the lastdb benchmark CI.
-  ROUTINES_SCHEMA_ENV: ${{ inputs.schema_environment || 'dev' }}
+  # Every arm gets its node from `lastdb dev` (session before-N for the PR base, after-N for the candidate).
 jobs:
   compare:
     name: Actual fleet commands, owned setup and latency
     # LastDB releases only the Apple silicon nightly (EdgeVector/lastdb #1985).
     runs-on: macos-15
-    timeout-minutes: 150
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,24 +36,19 @@ jobs:
           persist-credentials: false
       - name: Fetch and verify the latest lastdb nightly
         id: lastdb
-        uses: EdgeVector/.github/lastdb-node@52abc7a93c834d25217ee1b36479fa9a74ec280b
+        uses: EdgeVector/.github/lastdb-node@4f80ca8c3d0af6da9403b8a8743d8eaa94de2267
         with:
           start: "false"
-      - name: Name the daemon and the command
+      - name: Name the nightly
         id: nightly
         env:
-          LASTDBD: ${{ steps.lastdb.outputs.lastdbd }}
-          LASTDB: ${{ steps.lastdb.outputs.lastdb }}
           TAG: ${{ steps.lastdb.outputs.tag }}
           OID: ${{ steps.lastdb.outputs.revision }}
-          VERSION: ${{ steps.lastdb.outputs.version }}
-          SHA256: ${{ steps.lastdb.outputs.sha256 }}
         shell: bash
         run: |
           set -euo pipefail
-          printf 'tag=%s\noid=%s\nlastdbd=%s\nlastdb=%s\n' "$TAG" "$OID" "$LASTDBD" "$LASTDB" >> "$GITHUB_OUTPUT"
-      # The node and artifact helpers come from the same source as the nightly daemon.
-      # Cleanup receipt checks live in scripts/cleanup.py. lastdb no longer ships scripts/disk_v2.
+          printf 'tag=%s\noid=%s\n' "$TAG" "$OID" >> "$GITHUB_OUTPUT"
+      # The artifact receipt helper comes from the same source as the nightly. Nodes come from `lastdb dev`.
       - uses: actions/checkout@v4
         with:
           repository: EdgeVector/lastdb
@@ -81,17 +70,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/routines-results/source"
           printf 'Candidate %s\nPR base %s\nLastDB nightly %s\nLastDB source %s\n' \
             "$APP_AFTER" "$APP_BEFORE" "$LASTDB_TAG" "$LASTDB_OID" > "$RUNNER_TEMP/routines-results/source/revisions.txt"
-      - name: Typecheck the candidate and the PR-base control
+      - name: Typecheck the candidate and install the PR-base control
         run: |
           set -euo pipefail
-          for label in control candidate; do
-            cd "$GITHUB_WORKSPACE/$label"
-            bun install --frozen-lockfile
-            bunx tsc --noEmit
-          done
+          cd "$GITHUB_WORKSPACE/control"
+          bun install --frozen-lockfile
+          cd "$GITHUB_WORKSPACE/candidate"
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
       - name: Build the actual app commands
-        env:
-          LASTDBD: ${{ steps.nightly.outputs.lastdbd }}
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/routines-binaries"
@@ -100,20 +87,30 @@ jobs:
             bun build src/cli.ts --compile --outfile "$RUNNER_TEMP/routines-binaries/$label"
           done
           cd "$RUNNER_TEMP/routines-binaries"
-          shasum -a 256 control candidate "$LASTDBD" > "$RUNNER_TEMP/routines-results/source/programs.sha256"
+          shasum -a 256 control candidate "$(command -v lastdb)" > "$RUNNER_TEMP/routines-results/source/programs.sha256"
       - name: Compare actual commands in balanced orders on the latest nightly
         id: operations
         env:
-          LASTDBD: ${{ steps.nightly.outputs.lastdbd }}
           LASTDB_OID: ${{ steps.nightly.outputs.oid }}
         run: |
-          python3 candidate/scripts/fleet-status-latency.py --schema-environment "$ROUTINES_SCHEMA_ENV" \
+          python3 candidate/scripts/fleet-status-latency.py \
             --candidate "$GITHUB_WORKSPACE/candidate" --candidate-revision "$APP_AFTER" \
             --control "$GITHUB_WORKSPACE/control" --control-revision "$APP_BEFORE" \
             --control-binary "$RUNNER_TEMP/routines-binaries/control" --candidate-binary "$RUNNER_TEMP/routines-binaries/candidate" \
-            --daemon "$LASTDBD" --daemon-revision "$LASTDB_OID" \
-            --lastdb-source "$GITHUB_WORKSPACE/lastdb" --records 256 --samples 20 \
+            --daemon-revision "$LASTDB_OID" --work "$RUNNER_TEMP/routines-dev" \
+            --records 256 --samples 20 \
             --output "$RUNNER_TEMP/routines-results/measurements"
+      - name: Stop every node and delete its session
+        if: always()
+        run: |
+          # The script deletes each session itself. This is the backstop when it stopped early.
+          # `down --delete` prints "No session here." and exits 0 when nothing exists.
+          if [ -d "$RUNNER_TEMP/routines-dev" ]; then
+            cd "$RUNNER_TEMP/routines-dev"
+            for session in before-0 after-0 after-1 before-1; do
+              lastdb dev --session "$session" down --delete
+            done
+          fi
       - name: Check the finite retained output before upload
         if: always()
         id: evidence

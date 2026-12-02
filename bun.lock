@@ -6,6 +6,7 @@
       "name": "routines",
       "dependencies": {
         "@sentry/node": "^10.65.0",
+        "@lastdb/app-sdk": "https://github.com/EdgeVector/lastdb/releases/download/sdk-v0.24.0/lastdb-app-sdk-0.24.0.tgz",
       },
       "devDependencies": {
         "@types/bun": "latest",
@@ -21,6 +22,8 @@
     "@apm-js-collab/tracing-hooks": ["@apm-js-collab/tracing-hooks@0.13.0", "", { "dependencies": { "@apm-js-collab/code-transformer": "^0.18.0", "debug": "^4.4.1", "module-details-from-path": "^1.0.4" } }, "sha512-mTvWz9rnQwx1U3h0XPTHaX7bgfkpipLLTQyjlC2cdhQpQEuoLT0AGzoydeoq2NxfEVv6fWOOETcSbb2nptleyw=="],
 
     "@jridgewell/sourcemap-codec": ["@jridgewell/sourcemap-codec@1.5.5", "", {}, "sha512-cYQ9310grqxueWbl+WuIUIaiUaDcj7WOq5fVhEljNVgRfOUhY9fy2zTvfoqWsnebh8Sl70VScFbICvJnLKB0Og=="],
+
+    "@lastdb/app-sdk": ["@lastdb/app-sdk@https://github.com/EdgeVector/lastdb/releases/download/sdk-v0.24.0/lastdb-app-sdk-0.24.0.tgz", {}, "sha512-NYwXEifjDKtz+cJkcPoLGoVtnol/wBQ8xhP3CgiwYYaR6QDdEwgGR0cPT4XECbqvwRrW3yb8noBI84tdZaIuoA=="],
 
     "@opentelemetry/api": ["@opentelemetry/api@1.9.1", "", {}, "sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q=="],
 

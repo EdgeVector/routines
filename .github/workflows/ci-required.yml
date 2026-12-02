@@ -4,6 +4,10 @@
 # `gate` runs .lastgit/ci.sh on macOS: shell syntax, the prompt lint, a per-file
 # `bun build`, and `bunx tsc --noEmit`. The repo has no tests (deleted 2026-10-09).
 #
+# `node-proof` starts a node with `lastdb dev`, installs this checkout on it, runs the registry install
+# steps (prepare, probe) in a clean checkout, and then writes and reads the fleet status through the app's commands.
+# `app-ci-rules` is the EdgeVector/.github lint of the three app rules; it fails the check on a finding.
+#
 # `Registry commit identity` checks the commit author after a push to main.
 name: ci-required
 
@@ -25,7 +29,7 @@ jobs:
   gate:
     name: gate
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,16 +41,66 @@ jobs:
           FORCE_COLOR: "0"
         run: bash .lastgit/ci.sh
 
+  node-proof:
+    name: node-proof
+    # LastDB ships only an Apple silicon build, so the node runs on macos-15.
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      # Fetch and verify the newest nightly and put `lastdb` on PATH. The node comes from `lastdb dev up`.
+      - uses: EdgeVector/.github/lastdb-node@4f80ca8c3d0af6da9403b8a8743d8eaa94de2267
+        with:
+          start: "false"
+      - name: Start a node with lastdb dev
+        run: lastdb dev up --json
+      - name: Install the app from this checkout on the node
+        run: lastdb dev install owner "$PWD"
+      - name: Registry install steps in a clean checkout (prepare, then probe)
+        # The registry builds the app from a clean source tree: it runs install.prepare, then install.probe.
+        # This runs the same steps from the manifest, as written, with the installer's environment.
+        # It runs before any other bun install, so bun's cache is cold.
+        run: |
+          git clone --quiet --no-hardlinks "$PWD" "$RUNNER_TEMP/registry-source"
+          lastdb dev exec --as-app routines owner -- bash scripts/run-manifest-steps.sh prepare "$RUNNER_TEMP/registry-source"
+          lastdb dev exec --as-app routines owner -- bash scripts/run-manifest-steps.sh probe "$RUNNER_TEMP/registry-source"
+      - name: Install dependencies and typecheck
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+      - name: Write and read the fleet status through the app's commands
+        run: lastdb dev exec --as-app routines owner -- bash scripts/check-on-node.sh
+      - name: Stop the node and delete its session
+        if: always()
+        run: lastdb dev down --delete
+
+  app-ci-rules:
+    name: app-ci-rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: EdgeVector/.github/app-ci-rules@9b01d69243aa1dabd02bef12f141fc8230a5a693
+        with:
+          fail-on-findings: "true"
+
   ci-required:
     name: ci-required
     if: ${{ always() }}
-    needs: [gate]
+    needs: [gate, node-proof, app-ci-rules]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require every needed job to succeed
         env:
           GATE_RESULT: ${{ needs.gate.result }}
+          NODE_RESULT: ${{ needs.node-proof.result }}
+          RULES_RESULT: ${{ needs.app-ci-rules.result }}
         run: |
-          echo "gate=$GATE_RESULT"
-          test "$GATE_RESULT" = "success"
+          echo "gate=$GATE_RESULT node-proof=$NODE_RESULT app-ci-rules=$RULES_RESULT"
+          test "$GATE_RESULT" = "success" && test "$NODE_RESULT" = "success" && test "$RULES_RESULT" = "success"
