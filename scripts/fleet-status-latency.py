@@ -210,7 +210,7 @@ def registry(home, records):
         values = {"id": identifier, "prompt": "Calculate the checksum of the owned public input file.",
             "harness": "codex", "model": "gpt-6", "pin": True, "rrule": "FREQ=DAILY;BYHOUR=12;BYMINUTE=0;BYSECOND=0",
             "cwd": str(home), "status": "active" if index % 2 == 0 else "paused", "group": "dogfood",
-            "gate_command": "sha256sum " + shlex.quote(str(payload)), "timeout_min": 1}
+            "gate_command": "shasum -a 256 " + shlex.quote(str(payload)), "timeout_min": 1}
         (directory / f"{identifier}.toml").write_text("\n".join(f"{key} = {json.dumps(value)}" for key, value in values.items()) + "\n")
     return {f"ci-routine-{index:06d}" for index in range(records)}
 

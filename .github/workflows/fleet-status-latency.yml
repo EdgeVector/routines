@@ -26,7 +26,8 @@ env:
 jobs:
   compare:
     name: Actual fleet commands, owned setup and latency
-    runs-on: ubuntu-24.04
+    # LastDB releases only the Apple silicon nightly (EdgeVector/lastdb #1985).
+    runs-on: macos-15
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +42,7 @@ jobs:
           persist-credentials: false
       - name: Fetch and verify the latest lastdb nightly
         id: lastdb
-        uses: EdgeVector/.github/lastdb-node@9e14e0a569c77c7e7229ff9b6e00664c597ccabe
+        uses: EdgeVector/.github/lastdb-node@52abc7a93c834d25217ee1b36479fa9a74ec280b
         with:
           start: "false"
       - name: Name the daemon and the command
@@ -99,7 +100,7 @@ jobs:
             bun build src/cli.ts --compile --outfile "$RUNNER_TEMP/routines-binaries/$label"
           done
           cd "$RUNNER_TEMP/routines-binaries"
-          sha256sum control candidate "$LASTDBD" > "$RUNNER_TEMP/routines-results/source/programs.sha256"
+          shasum -a 256 control candidate "$LASTDBD" > "$RUNNER_TEMP/routines-results/source/programs.sha256"
       - name: Compare actual commands in balanced orders on the latest nightly
         id: operations
         env:
@@ -139,7 +140,7 @@ jobs:
           python3 lastdb/scripts/benchmarks/artifact.py \
             --output "$RUNNER_TEMP/routines-artifact-receipt"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/routines-artifact.zip"
-          printf '%s  %s\n' "${ARTIFACT_SHA256#sha256:}" "$RUNNER_TEMP/routines-artifact.zip" | sha256sum --check
+          printf '%s  %s\n' "${ARTIFACT_SHA256#sha256:}" "$RUNNER_TEMP/routines-artifact.zip" | shasum -a 256 --check
           unzip -t "$RUNNER_TEMP/routines-artifact.zip" > /dev/null
   benchmark-complete:
     if: ${{ always() }}
