@@ -43,8 +43,6 @@ for f in src/*.ts; do
   echo "bun build $f"
   bun build "$f" --target=bun --outfile=/dev/null
 done
-echo "bun build scripts/node-probe.ts"
-bun build scripts/node-probe.ts --target=bun --outfile=/dev/null
 
 # 2b. whole-program typecheck — per-file `bun build` misses cross-file type
 # errors (e.g. a call site missing a required field of another module's type).
@@ -57,16 +55,12 @@ if [ -f tsconfig.json ]; then
   bunx tsc --noEmit
 fi
 
-# 3. manifest: no named alternate key, and exactly the marked field of RoutineStatus
-echo "== lastdb-app.json alternate keys =="
+# 3. manifest: the version matches package.json, the app declares no schemas and no dependencies
+echo "== lastdb-app.json =="
 want_version=$(jq -r .version package.json)
 jq -e --arg version "$want_version" '
-  .app_id == "routines" and .version == $version and .dependencies == []
-  and (.schemas | all(.record_keys.alternates == {}))
-  and (.schemas[] | select(.name == "RoutineStatus") | .field_keys == {
-        "routine_fleet_bucket_key": {"alternate_key": {"order_by": ["routine_schedule_status_text", "routine_display_group_identifier"]}}})
-  and ([.schemas[] | select(.name != "RoutineStatus") | has("field_keys")] | any | not)
+  .app_id == "routines" and .version == $version and .dependencies == [] and .schemas == [] and (has("access") | not)
 ' lastdb-app.json >/dev/null || {
-  echo "lastdb-app.json: wrong version, a missing "dependencies": [], a named alternate key, or the marked fields of RoutineStatus" >&2
+  echo "lastdb-app.json: wrong version, or it declares schemas, access or dependencies" >&2
   exit 1
 }

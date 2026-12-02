@@ -3,9 +3,16 @@
 // Unattended loops must survive session exit (never a background subagent), so
 // routinesd runs as a launchd user agent. `routines install-daemon` writes the
 // plist and bootstraps it; `routines uninstall-daemon` reverses it.
+//
+// One command form for every writer. `scripts/registry-services.py` (the
+// manifest's post_install) writes
+//   <apps root>/routines/current/source/bin/registry-routines <verb> <args>
+// and this file writes the same command, so a first install and a later app
+// upgrade agree. `current` is the app registry's link to the installed version,
+// so the command never names a version.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -52,96 +59,25 @@ export const SCHEDULER_PROCESS_TYPE = "Standard";
  */
 export const THROTTLED_PROCESS_TYPES: readonly string[] = ["Background"];
 
-/** Read the `ProcessType` value out of a rendered or on-disk plist. */
-export function readProcessType(plistXml: string): string | null {
-  const m = plistXml.match(/<key>ProcessType<\/key>\s*<string>([^<]*)<\/string>/);
-  return m ? m[1]!.trim() : null;
-}
-
 /**
- * True only for a value we READ and recognised as throttled.
+ * The registry command launchd runs: `<apps root>/routines/current/source/bin/registry-routines`.
  *
- * `null` means the plist had no ProcessType key, or could not be read. That is
- * "I did not judge", not "it is fine", and callers must not render it as a
- * clean result.
+ * The same formula as `command` in `scripts/registry-services.py`. A refusal
+ * (instead of a path that does not exist) when the app is not installed, because
+ * launchd would otherwise load a job that exits at once and KeepAlive loops it.
  */
-export function isThrottledProcessType(value: string | null): boolean {
-  return value != null && THROTTLED_PROCESS_TYPES.includes(value);
-}
-
-/**
- * The shell wrapper launchd runs instead of the daemon binary, when present.
- *
- * The daemon needs two things that a plist cannot carry safely or cannot carry
- * at all:
- *
- * 1. `CLAUDE_CODE_OAUTH_TOKEN`, resolved at start time from `lastsecrets`. A
- *    secret must not be written into a world-readable plist, and the in-process
- *    resolver reaches the LOCKED login keychain from inside the daemon, so
- *    every claude leg 401s and re-arms `harness-outage-claude`.
- * 2. `ROUTINES_FALLBACK_CHAIN`, whose source of truth is `local-env.sh`. On
- *    2026-09-07 that file called itself the single source of truth and nothing
- *    sourced it; the live daemon carried 14 variables and none was the chain.
- *
- * A wrapper resolves both in a shell, before `exec`, so the value never lands
- * on disk. This generator therefore names the wrapper when it exists. Before
- * this, `renderPlist` always emitted `dist/routines daemon`, so every
- * `hygiene --ff-install` fast-forward silently reverted the daemon to a
- * credential-less launch and fenced 71 of 73 routines into `safe_skip`.
- *
- * See papercut-routines-plist-generator-fix-never-reaches-the-live-launchagent-20260905.
- */
-export function routinesdLaunchWrapperPath(home: string = routinesHome()): string {
-  return join(home, "daemon", "routinesd-launch.sh");
-}
-
-/** True only for a wrapper that exists AND launchd could actually execute. */
-export function isExecutableWrapper(path: string): boolean {
-  try {
-    const st = statSync(path);
-    return st.isFile() && (st.mode & 0o111) !== 0;
-  } catch {
-    return false;
+export function registryRoutinesCommand(): string {
+  const root = process.env.LASTDB_APPS_ROOT || join(homedir(), ".local", "share", "lastdb-apps");
+  const command = join(root, "routines", "current", "source", "bin", "registry-routines");
+  if (!existsSync(command)) {
+    throw new Error(`${command} does not exist; install the app first (lastdb app install routines)`);
   }
+  return command;
 }
 
-/**
- * Read `ROUTINES_FALLBACK_CHAIN` out of `~/.routines/daemon/local-env.sh`.
- *
- * `local-env.sh` is the declared source of truth for the chain, so the plist
- * must agree with it rather than with whatever the installing shell happened
- * to export. Returns `null` when the file is missing or names no chain — that
- * is "not stated here", not "empty chain", and callers fall back to the
- * environment.
- */
-export function readFallbackChainFromLocalEnv(home: string = routinesHome()): string | null {
-  const path = join(home, "daemon", "local-env.sh");
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
-  return parseFallbackChainAssignment(text);
-}
-
-/** Last `ROUTINES_FALLBACK_CHAIN=` assignment in a shell fragment, unquoted. */
-export function parseFallbackChainAssignment(shell: string): string | null {
-  let found: string | null = null;
-  for (const line of shell.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("#")) continue;
-    const m = trimmed.match(/^(?:export\s+)?ROUTINES_FALLBACK_CHAIN=(.*)$/);
-    if (!m) continue;
-    let value = m[1]!.trim();
-    // Strip one matching quote pair; a `${VAR:-default}` form is not a literal
-    // chain and must not be written into the plist as one.
-    const quoted = value.match(/^"([^"]*)"$/) ?? value.match(/^'([^']*)'$/);
-    if (quoted) value = quoted[1]!;
-    if (!value || value.includes("$")) continue;
-    found = value;
-  }
-  return found;
+/** argv of the daemon job: `registry-routines daemon --stagger-ms <n>`. */
+export function daemonArgv(): string[] {
+  return [registryRoutinesCommand(), "daemon", "--stagger-ms", process.env.ROUTINES_STAGGER_MS || "60000"];
 }
 
 export function plistPath(): string {
@@ -149,19 +85,8 @@ export function plistPath(): string {
 }
 
 export interface PlistOptions {
-  /** Absolute path to the `routines` entrypoint (the CLI file or shim). */
-  program: string;
-  /** Runtime that runs the entrypoint (default: the current bun/node exec). */
-  runtime?: string;
-  /** The program is already a standalone executable; do not prepend a runtime. */
-  direct?: boolean;
-  /**
-   * The program is the launch wrapper, which appends `daemon` itself.
-   *
-   * A wrapper `exec`s the daemon with its own argument list, so launchd must
-   * not append a second `daemon` word after the script path.
-   */
-  wrapper?: boolean;
+  /** The full ProgramArguments of the job. */
+  argv: readonly string[];
   /** Extra env to inject (e.g. ROUTINES_HOME). */
   env?: Record<string, string>;
 }
@@ -174,14 +99,8 @@ function xmlEscape(s: string): string {
 }
 
 export function renderPlist(opts: PlistOptions): string {
-  const runtime = opts.runtime ?? process.execPath;
   const logDir = daemonLogDir();
-  const args = opts.wrapper
-    ? [opts.program]
-    : opts.direct
-      ? [opts.program, "daemon"]
-      : [runtime, opts.program, "daemon"];
-  const argXml = args.map((a) => `    <string>${xmlEscape(a)}</string>`).join("\n");
+  const argXml = opts.argv.map((a) => `    <string>${xmlEscape(a)}</string>`).join("\n");
 
   const env = { ROUTINES_HOME: routinesHome(), ...(opts.env ?? {}) };
   const envXml = Object.entries(env)
@@ -215,130 +134,6 @@ ${envXml}
 </dict>
 </plist>
 `;
-}
-
-/**
- * Build launchd options for either a source CLI or Bun's compiled executable.
- *
- * A compiled Bun program reports an embedded `/$bunfs/...` argv[1]. Passing
- * that pseudo-path back to the binary makes it look like a user argument, so
- * launchd must execute process.execPath directly instead.
- */
-export function plistOptionsForEntrypoint(opts: {
-  execPath: string;
-  entrypoint: string;
-  env?: Record<string, string>;
-  /** Wrapper to prefer. Defaults to the live one; pass `null` to ignore it. */
-  wrapperPath?: string | null;
-  /** Seam: decides whether the wrapper is runnable. Tests inject this. */
-  wrapperIsExecutable?: (path: string) => boolean;
-}): PlistOptions {
-  // The wrapper wins over both binary forms. It ends in `exec …/current/dist/
-  // routines daemon`, so launchd still supervises the same process; it only
-  // gains the env that a plist cannot carry. Resolving it here — not in
-  // `renderPlist` — keeps the renderer pure and every caller consistent.
-  const wrapper =
-    opts.wrapperPath === undefined ? routinesdLaunchWrapperPath() : opts.wrapperPath;
-  const isExecutable = opts.wrapperIsExecutable ?? isExecutableWrapper;
-  if (wrapper && isExecutable(wrapper)) {
-    return { program: wrapper, direct: true, wrapper: true, env: opts.env };
-  }
-  if (isBunfsEntrypoint(opts.entrypoint)) {
-    return { program: stableRegistryExecutable(opts.execPath), direct: true, env: opts.env };
-  }
-  return {
-    program: opts.entrypoint,
-    runtime: opts.execPath,
-    env: opts.env,
-  };
-}
-
-/**
- * True for Bun's embedded entrypoint pseudo-path.
- *
- * One spelling, so every launchd caller tests it the same way. Two callers
- * disagreeing on this is what shipped an unrunnable watchdog agent.
- */
-export function isBunfsEntrypoint(entrypoint: string): boolean {
-  return entrypoint.startsWith("/$bunfs/") || entrypoint.startsWith("$bunfs/");
-}
-
-/** A path inside one immutable app registry version tree, for any app. */
-const APP_REGISTRY_VERSION_PATH = /\/\.local\/share\/lastdb-apps\/[^/]+\/versions\/[^/]+\//;
-
-/**
- * argv for a launchd job that runs `routines <verb…>` as a one-shot.
- *
- * Both hazards it resolves were already named in this file, and the
- * `freeze-watch` installer reintroduced both by hand-building its argv from
- * `process.execPath` + `process.argv[1]` instead of coming through here:
- *
- * 1. A compiled Bun program reports an embedded `/$bunfs/...` argv[1], which
- *    the binary reads back as a user argument (see `plistOptionsForEntrypoint`).
- *    Measured 2026-10-01 against the shipped artifact, running the exact argv
- *    the installer would have written:
- *
- *      $ <binary> '/$bunfs/root/cli.ts' freeze-watch
- *      unknown command: /$bunfs/root/cli.ts          (exit 2)
- *
- *    So that agent would have exited 2 every 15 min and never run one check.
- * 2. A path inside one `versions/<digest>/` tree dies when app registry prunes
- *    it, and never picks up a later fix to the job itself (see
- *    `stableRegistryExecutable`).
- *
- * Any further launchd one-shot must come through this function.
- */
-export function launchdArgvForVerb(opts: {
-  execPath: string;
-  entrypoint: string;
-  verb: readonly string[];
-}): string[] {
-  const runtime = stableRegistryExecutable(opts.execPath);
-  const argv = isBunfsEntrypoint(opts.entrypoint)
-    ? [runtime, ...opts.verb]
-    : [runtime, stableRegistryExecutable(opts.entrypoint), ...opts.verb];
-  assertRunnableLaunchdArgv(argv);
-  return argv;
-}
-
-/**
- * Refuse an argv launchd cannot run, or that rots at the next prune.
- *
- * A structural guard rather than a comment, because the unrunnable form was
- * written while this file already documented why it does not work. Throwing is
- * correct here: the alternative is a loaded agent that reports nothing, which
- * is the exact failure the watchdog exists to end.
- */
-export function assertRunnableLaunchdArgv(argv: readonly string[]): void {
-  const pseudo = argv.find((a) => isBunfsEntrypoint(a));
-  if (pseudo != null) {
-    throw new Error(
-      `launchd argv names Bun's embedded pseudo-path, which the binary reads as a ` +
-        `user argument: ${pseudo}`,
-    );
-  }
-  const pinned = argv.find((a) => APP_REGISTRY_VERSION_PATH.test(a));
-  if (pinned != null) {
-    throw new Error(
-      `launchd argv is pinned to one app registry version tree, which dies at the ` +
-        `next prune: ${pinned}`,
-    );
-  }
-}
-
-/**
- * Keep launchd on the stable app registry `current` link, not one version tree.
- *
- * A running daemon can outlive artifact pruning. If its plist names the old
- * immutable version, KeepAlive cannot execute that missing path after a later
- * SIGTERM. The app-specific current link always resolves to the active build.
- */
-export function stableRegistryExecutable(execPath: string): string {
-  const normalized = execPath.replace(/\\/g, "/");
-  return normalized.replace(
-    /(\/\.local\/share\/lastdb-apps\/routines)\/versions\/[^/]+\//,
-    "$1/current/",
-  );
 }
 
 export interface InstallResult {
@@ -459,11 +254,7 @@ export function freezeWatchPlistPath(): string {
 export const FREEZE_WATCH_VERB: readonly string[] = ["freeze-watch", "--notify"];
 
 /**
- * Render the watchdog plist from an ALREADY RESOLVED argv.
- *
- * It takes argv rather than a program path on purpose: resolving it here would
- * be a second resolver, and the first thing a second resolver did was ship an
- * agent that could not run. Callers use `launchdArgvForVerb`.
+ * Render the watchdog plist from an argv. Callers use `freezeWatchArgv`.
  */
 export function renderFreezeWatchPlist(opts: {
   argv: readonly string[];
@@ -472,7 +263,6 @@ export function renderFreezeWatchPlist(opts: {
 }): string {
   const interval = opts.intervalSec ?? 900;
   const logDir = daemonLogDir();
-  assertRunnableLaunchdArgv(opts.argv);
   const argXml = opts.argv.map((a) => `    <string>${xmlEscape(a)}</string>`).join("\n");
   const env = { ROUTINES_HOME: routinesHome(), ...(opts.env ?? {}) };
   const envXml = Object.entries(env)
@@ -508,17 +298,15 @@ ${envXml}
 `;
 }
 
+export function freezeWatchArgv(): string[] {
+  return [registryRoutinesCommand(), ...FREEZE_WATCH_VERB];
+}
+
 export function installFreezeWatch(opts: {
-  execPath: string;
-  entrypoint: string;
   intervalSec?: number;
   env?: Record<string, string>;
 }): InstallResult {
-  const argv = launchdArgvForVerb({
-    execPath: opts.execPath,
-    entrypoint: opts.entrypoint,
-    verb: FREEZE_WATCH_VERB,
-  });
+  const argv = freezeWatchArgv();
   const p = freezeWatchPlistPath();
   mkdirSync(join(homedir(), "Library", "LaunchAgents"), { recursive: true });
   mkdirSync(daemonLogDir(), { recursive: true });

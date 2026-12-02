@@ -71,7 +71,7 @@ interface RunNowStart {
  * human-triggered run never overlaps a scheduled one (or another manual run).
  * The run executes through the same `runRoutine` the scheduler uses — same
  * spawn, same per-run log dir, same heartbeat. It is marked manual so a local
- * verification harness failure does not overwrite scheduled fleet status or
+ * verification harness failure does not overwrite the scheduled run state or
  * auto-file routine-error cards. Non-blocking: returns as soon as the run is
  * spawned; callers observe completion via the run's state/logs. */
 export function startRunNow(entry: RoutineEntry): RunNowStart {

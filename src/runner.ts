@@ -695,7 +695,7 @@ export function recordMissedDailyFire(
     // 2026-10-01 reached the fleet heartbeat log as `error ... dur=179951.5s`
     // (50h) with `timedOut: false`, which reads as a two-day hang. Every
     // duration consumer takes this field (heartbeat line, `routines show`,
-    // the HTML run list, the LastDB run summary's duration_ms), so the lie
+    // the HTML run list), so the lie
     // has to die here and not in one renderer. The gap is not lost: the
     // outcome detail carries since= / first= / coalesced_to= exactly.
     durationMs: 0,
@@ -946,7 +946,7 @@ async function runOnce(
   // Claude legs: hand the child a credential that does not go through the
   // macOS login keychain (CLAUDE_CODE_OAUTH_TOKEN from LastSecrets). See
   // claude-auth.ts for the order; ANTHROPIC_API_KEY is deliberately never set
-  // here (subscription-only rule, local-env.sh unsets it).
+  // here (subscription-only rule).
   const claudeAuth =
     entry.harness === "claude" ? await resolveClaudeAuthEnv(configuredEnv) : null;
   const claudeAuthSource = claudeAuth?.source;

@@ -5,7 +5,7 @@
 # `bun build`, and `bunx tsc --noEmit`. The repo has no tests (deleted 2026-10-09).
 #
 # `node-proof` starts a node with `lastdb dev`, installs this checkout on it, runs the registry install
-# steps (prepare, probe) in a clean checkout, and then writes and reads the fleet status through the app's commands.
+# steps (prepare, probe) in a clean checkout, and then runs scripts/check-on-node.sh: a real run, pause and resume, read back through the app's commands.
 # `app-ci-rules` is the EdgeVector/.github lint of the three app rules; it fails the check on a finding.
 #
 # `Registry commit identity` checks the commit author after a push to main.
@@ -71,7 +71,7 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run typecheck
-      - name: Write and read the fleet status through the app's commands
+      - name: Run, pause and resume routines, and read them back through the app's commands
         run: lastdb dev exec --as-app routines owner -- bash scripts/check-on-node.sh
       - name: Stop the node and delete its session
         if: always()

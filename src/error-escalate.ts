@@ -16,8 +16,7 @@
 //   - Never throw out of escalate paths (scheduler must not die)
 //
 // Recovery: a later classified ok/noop run unlinks the per-id stamp so
-// recovered routines cannot keep presenting as errored. Hygiene also drops
-// recovered stamps instead of waiting 14 days.
+// recovered routines cannot keep presenting as errored.
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";

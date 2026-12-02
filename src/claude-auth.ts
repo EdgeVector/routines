@@ -19,8 +19,7 @@
 // CLAUDE_CODE_OAUTH_TOKEN is the token `claude setup-token` mints for headless
 // use; it bills the Claude subscription, not the Console API meter. The
 // subscription-only rule (brain preference-claude-cli-subscription-only-no-api-key)
-// is untouched: this module never sets ANTHROPIC_API_KEY, and
-// ~/.routines/daemon/local-env.sh keeps unsetting it.
+// is untouched: this module never sets ANTHROPIC_API_KEY.
 //
 // The token value is never logged. Only the source label is recorded.
 
