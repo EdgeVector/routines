@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # The app's own check on a real node: real writes (a run, a pause, a resume) and reads (status, logs, list) through the app's commands, with the output compared.
 # The app keeps its state on disk, not in LastDB, so the check runs in a scratch home and needs no node socket.
-# CI runs it as the installed app, from a checkout:
-#   lastdb dev exec --as-app routines owner -- bash scripts/check-on-node.sh
+# CI runs it from a checkout: bash scripts/check-on-node.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

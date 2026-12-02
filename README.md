@@ -367,10 +367,10 @@ The JSON API (for scripting): `GET /api/routines`, `GET /api/routines/<id>/runs`
 
 Source syntax and type checks do not prove the running app.
 The required merge checks are `ci-required` and `generated-evidence`.
-`ci-required` includes `node-proof`: a `lastdb dev` node, this checkout installed on it, the manifest's install steps (prepare, then probe) in a clean clone, and `scripts/check-on-node.sh`.
+`ci-required` includes `install-proof`: the manifest's install steps (prepare, then probe) in a clean clone, the typecheck, and `scripts/check-on-node.sh`.
 That script runs in a scratch home. It writes a run, a pause and a resume through the app's commands, reads them back with `status` and `logs`, and checks that a removed registry file leaves the status.
 It includes `app-ci-rules`, the EdgeVector lint of the three app rules (a node is reached through the SDK, app CI starts nodes with `lastdb dev`).
-The app keeps no records in LastDB (`schemas` is empty in `lastdb-app.json`), so the node proves the install, not a stored record.
+The app keeps no records in LastDB and declares no access (`schemas` is empty in `lastdb-app.json`), so CI starts no node; `lastdb dev install` refuses a manifest without access.
 
 ## Daemon
 
