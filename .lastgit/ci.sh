@@ -36,7 +36,9 @@ if [ -f scripts/lint-prompt-closeout.sh ] && [ -d prompts ]; then
   bash scripts/lint-prompt-closeout.sh prompts
 fi
 
-# 2. typecheck / build every TS entrypoint
+# 2. typecheck / build every TS entrypoint. The SDK is a dependency, so install before the first build.
+echo "bun install --frozen-lockfile"
+bun install --frozen-lockfile
 for f in src/*.ts; do
   echo "bun build $f"
   bun build "$f" --target=bun --outfile=/dev/null
