@@ -22,21 +22,14 @@ import {
   startDaemon,
 } from "./daemon.ts";
 import {
+  daemonArgv,
   installDaemon,
-  plistOptionsForEntrypoint,
   plistPath,
-  readFallbackChainFromLocalEnv,
   renderPlist,
   uninstallDaemon,
   installFreezeWatch,
   uninstallFreezeWatch,
 } from "./launchd.ts";
-import {
-  installHygieneDaemon,
-  runHygiene,
-  uninstallHygieneDaemon,
-  type HygieneResult,
-} from "./hygiene.ts";
 import {
   decideSurfacing,
   freezeStatePath,
@@ -56,7 +49,6 @@ import { registryDir, routinesHome, runsDir, withoutLastDbAppIdentity } from "./
 import { runRoutine } from "./runner.ts";
 import { startServer } from "./server.ts";
 import { loadProjectConfig } from "./project-config.ts";
-import { publishFleetStatus, readFleetStatus } from "./publish-status.ts";
 import { initRoutinesSentry } from "./observability.ts";
 import { runCapacityControllerTick } from "./capacity-runtime.ts";
 
@@ -83,10 +75,6 @@ Commands:
                               harness-outage-<p>. Other text is a no-op.
                               Exit 0. Best-effort; does not fail the caller.
   logs <id>                   show recent runs for a routine (--json, --path, --tail)
-  publish-status              write slim fleet status records to LastDB (--json)
-  read-status                 read and validate the bounded fleet view (--json)
-  hygiene                     mechanical cleanup (prune runs/memory, daemon check,
-                              publish-status). No LLM. See --help notes below.
   web                         serve the local dashboard (localhost); --port, --host
   doctor                      validate the registry + environment (+ configurations)
   daemon                      run the scheduler loop (launchd entrypoint); --once, --catchup <s>,
@@ -94,8 +82,6 @@ Commands:
   capacity-controller         run one quota + idle-ladder controller tick; --dry-run, --json
   install-daemon              install + load the launchd user agent
   uninstall-daemon            unload + remove the launchd user agent
-  install-hygiene             install + load hourly mechanical hygiene launchd agent
-  uninstall-hygiene           unload the hygiene launchd agent
   install-freeze-watch        install + load the OUT-OF-FLEET fleet-freeze watchdog agent
   uninstall-freeze-watch      unload the freeze-watch launchd agent
   freeze-watch                one freeze check (no node, no daemon); --bound-seconds <n>,
@@ -128,19 +114,7 @@ Environment:
                               is not consulted)
   ROUTINES_SECURITY_BIN       macOS security(1) override for the keychain
                               lockout probe when explicitly allowed (unset ⇒ no probe)
-  ROUTINES_SITUATIONS_CLI     situations binary (default: situations)
-
-Hygiene:
-  --dry-run                   report only; do not delete/truncate
-  --json                      machine-readable summary
-  --no-publish                skip routines publish-status
-  --ff-install                refresh a stale app-registry daemon install
-  --no-restart                with --ff-install, skip the routinesd restart
-  --keep-runs N               per-id CEILING on run dirs kept (default 20)
-  --keep-days N               within that ceiling, drop runs older than N days
-                              (default 7); never widens what --keep-runs allows
-  --memory-lines N            truncate memory.md to last N lines (default 100)
-  --escalate-days N           drop error-escalate/*.json older than N days (default 14)`;
+  ROUTINES_SITUATIONS_CLI     situations binary (default: situations)`;
 
 const RUN_SYNOPSIS = "routines run <id> [--quiet] [--resume-run <run-dir>]";
 const ROUTE_SYNOPSIS = "routines route <id> [--harness claude|codex|grok|gemini] [--model <model>]";
@@ -274,12 +248,6 @@ async function main(argv: string[]): Promise<number> {
       return cmdAgentExec(rest);
     case "logs":
       return cmdLogs(rest);
-    case "publish-status":
-      return await cmdPublishStatus(rest);
-    case "read-status":
-      return await cmdReadStatus(rest);
-    case "hygiene":
-      return cmdHygiene(rest);
     case "web":
       return cmdWeb(rest);
     case "doctor":
@@ -292,10 +260,6 @@ async function main(argv: string[]): Promise<number> {
       return cmdInstallDaemon();
     case "uninstall-daemon":
       return cmdUninstallDaemon();
-    case "install-hygiene":
-      return cmdInstallHygiene();
-    case "uninstall-hygiene":
-      return cmdUninstallHygiene();
     case "install-freeze-watch":
       return cmdInstallFreezeWatch();
     case "uninstall-freeze-watch":
@@ -575,63 +539,6 @@ function cmdAgentExecReportFailure(rest: string[]): number {
   return 0;
 }
 
-async function cmdPublishStatus(rest: string[]): Promise<number> {
-  const { values } = parseArgs({
-    args: rest,
-    options: {
-      json: { type: "boolean" },
-      "dry-run": { type: "boolean" },
-      runs: { type: "string" },
-      "tail-bytes": { type: "string" },
-    },
-    allowPositionals: true,
-  });
-  const runLimit = values.runs ? Number(values.runs) : undefined;
-  const logTailBytes = values["tail-bytes"] ? Number(values["tail-bytes"]) : undefined;
-  if (runLimit !== undefined && (!Number.isInteger(runLimit) || runLimit < 1)) {
-    console.error(`invalid --runs ${values.runs}`);
-    return 2;
-  }
-  if (logTailBytes !== undefined && (!Number.isInteger(logTailBytes) || logTailBytes < 1)) {
-    console.error(`invalid --tail-bytes ${values["tail-bytes"]}`);
-    return 2;
-  }
-  const result = await publishFleetStatus({
-    dryRun: values["dry-run"] === true,
-    runLimit,
-    logTailBytes,
-  });
-  if (values.json) {
-    console.log(JSON.stringify(result, null, 2));
-    return 0;
-  }
-  const action = result.dryRun ? "DRY-RUN" : "PUBLISHED";
-  console.log(
-    `${action} routines fleet status captured_at=${result.capturedAt} rows=${result.rows.length} run_summaries=${result.runSummaries.length}`,
-  );
-  console.log(
-    `schemas status=${result.schemaHashes.status} run_summary=${result.schemaHashes.runSummaryV2} fleet_summary=${result.schemaHashes.fleetSummary}`,
-  );
-  return 0;
-}
-
-async function cmdReadStatus(rest: string[]): Promise<number> {
-  const { values } = parseArgs({
-    args: rest,
-    options: { json: { type: "boolean" } },
-    allowPositionals: false,
-  });
-  const result = await readFleetStatus();
-  if (values.json) {
-    console.log(JSON.stringify(result, null, 2));
-    return 0;
-  }
-  console.log(
-    `READ routines fleet status captured_at=${result.summary.captured_at} rows=${result.rows.length} attempts=${result.attempts}`,
-  );
-  return 0;
-}
-
 function cmdLogs(rest: string[]): number {
   const { values, positionals } = parseArgs({
     args: rest,
@@ -843,11 +750,6 @@ function cmdCapacityController(rest: string[]): number {
   return 0;
 }
 
-function selfProgram(): string {
-  // The CLI entrypoint path (this file, or the shim that runs it).
-  return process.argv[1] ?? join(import.meta.dir ?? ".", "cli.ts");
-}
-
 function launchdEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   // launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin — no homebrew,
@@ -879,25 +781,20 @@ function launchdEnv(): Record<string, string> {
   // an empty DSN into the plist and the locator default never applied.
   env.OBS_SENTRY_DSN = process.env.OBS_SENTRY_DSN || "lastsecrets://obs-sentry-dsn-routines";
   env.OBS_SENTRY_ENVIRONMENT = process.env.OBS_SENTRY_ENVIRONMENT || "production";
-  env.OBS_SENTRY_RELEASE = process.env.OBS_SENTRY_RELEASE || `routines@${pkg.version}`;
+  env.OBS_SENTRY_RELEASE = `routines@${pkg.version}`;
   // The fallback chain decides which harness a fenced leg reroutes to. When it
   // is absent the daemon has ONE harness, so a single usage-limit Situation
-  // fences the whole fleet. `local-env.sh` owns the value; the installing
-  // shell is only the fallback, because a login shell that never sourced that
-  // file would otherwise write a plist that disagrees with it.
-  const chain = readFallbackChainFromLocalEnv() ?? process.env.ROUTINES_FALLBACK_CHAIN;
+  // fences the whole fleet. The service file's environment is the one home of
+  // the value: install-daemon takes it from the installing environment, and
+  // scripts/registry-services.py keeps whatever the file holds.
+  const chain = process.env.ROUTINES_FALLBACK_CHAIN;
   if (chain) env.ROUTINES_FALLBACK_CHAIN = chain;
+  if (process.env.ROUTINES_STAGGER_MS) env.ROUTINES_STAGGER_MS = process.env.ROUTINES_STAGGER_MS;
   return env;
 }
 
 function cmdInstallDaemon(): number {
-  const res = installDaemon(
-    plistOptionsForEntrypoint({
-      execPath: process.execPath,
-      entrypoint: selfProgram(),
-      env: launchdEnv(),
-    }),
-  );
+  const res = installDaemon({ argv: daemonArgv(), env: launchdEnv() });
   console.log(`plist: ${res.plistPath}`);
   console.log(res.message);
   return res.loaded ? 0 : 1;
@@ -909,90 +806,8 @@ function cmdUninstallDaemon(): number {
   return 0;
 }
 
-function cmdInstallHygiene(): number {
-  const res = installHygieneDaemon({ program: selfProgram(), env: launchdEnv() });
-  console.log(`plist: ${res.plistPath}`);
-  console.log(res.message);
-  return res.loaded ? 0 : 1;
-}
-
-function cmdUninstallHygiene(): number {
-  const res = uninstallHygieneDaemon();
-  console.log(res.message);
-  return 0;
-}
-
-function cmdHygiene(rest: string[]): number {
-  const { values } = parseArgs({
-    args: rest,
-    options: {
-      "dry-run": { type: "boolean" },
-      json: { type: "boolean" },
-      "no-publish": { type: "boolean" },
-      "ff-install": { type: "boolean" },
-      "no-restart": { type: "boolean" },
-      "keep-runs": { type: "string" },
-      "keep-days": { type: "string" },
-      "memory-lines": { type: "string" },
-      "escalate-days": { type: "string" },
-    },
-    allowPositionals: true,
-  });
-  const num = (raw: string | undefined, fallback: number): number => {
-    if (raw == null || raw === "") return fallback;
-    const n = Number(raw);
-    return Number.isFinite(n) && n >= 0 ? n : fallback;
-  };
-  const result = runHygiene({
-    dryRun: values["dry-run"] === true,
-    publishStatus: values["no-publish"] !== true,
-    ffInstall: values["ff-install"] === true,
-    restartDaemonAfterFf: values["no-restart"] !== true,
-    keepRunsPerId: num(values["keep-runs"], 20),
-    keepDays: num(values["keep-days"], 7),
-    memoryMaxLines: num(values["memory-lines"], 100),
-    escalateMaxAgeDays: num(values["escalate-days"], 14),
-  });
-  if (values.json) {
-    console.log(JSON.stringify(result, null, 2));
-  } else {
-    printHygieneHuman(result);
-  }
-  // Non-zero only when the daemon is missing or an opted-in install ff failed.
-  // publish-status can fail on missing catalog schemas without blocking prune.
-  if (!result.daemon.loaded) return 1;
-  if (result.installFf.attempted && !result.installFf.ok) return 1;
-  return 0;
-}
-
-function printHygieneHuman(r: HygieneResult): void {
-  const mode = r.dryRun ? "DRY-RUN" : "APPLIED";
-  console.log(`routines hygiene ${mode}  home=${r.home}`);
-  console.log(
-    `  pruned_runs=${r.prunedRuns} truncated_memories=${r.truncatedMemories} pruned_escalate=${r.prunedEscalate} ~bytes_freed=${r.bytesFreedEstimate}`,
-  );
-  console.log(`  daemon: ${r.daemon.detail}`);
-  console.log(`  publish: ${r.publish.detail}`);
-  console.log(`  prompt_doctor: ${r.promptDoctor.detail}`);
-  console.log(`  install_ff: ${r.installFf.detail}`);
-  if (r.warnings.length > 0) {
-    console.log("  warnings:");
-    for (const w of r.warnings) console.log(`    - ${w}`);
-  }
-  if (r.items.length > 0 && r.items.length <= 30) {
-    console.log("  items:");
-    for (const it of r.items) console.log(`    [${it.kind}] ${it.path} — ${it.detail}`);
-  } else if (r.items.length > 30) {
-    console.log(`  items: ${r.items.length} (use --json for full list)`);
-  }
-}
-
 function cmdInstallFreezeWatch(): number {
-  const res = installFreezeWatch({
-    execPath: process.execPath,
-    entrypoint: selfProgram(),
-    env: launchdEnv(),
-  });
+  const res = installFreezeWatch({ env: launchdEnv() });
   console.log(`plist: ${res.plistPath}`);
   console.log(res.message);
   return res.loaded ? 0 : 1;
@@ -1081,9 +896,7 @@ function writeFreezeState(next: FreezeState): void {
 /**
  * Surface, do not just log.
  *
- * A warning written only to a launchd .out.log reaches nobody: 14 consecutive
- * hygiene warnings went unread through an 8h53m fleet outage
- * (papercut-hygiene-sees-unloaded-routinesd-and-never-heals-it). `situations
+ * A warning written only to a launchd .out.log reaches nobody. `situations
  * notice` lands on the timeline that every routine and every agent reads in its
  * own first step, and it needs no routine to be dispatching.
  */
@@ -1123,18 +936,8 @@ function postFreezeNotice(kind: string, v: FreezeVerdict, nowIso: string): void 
 }
 
 function cmdPrintPlist(): number {
-  // Same options `install-daemon` uses, env included. A print that omitted the
-  // env made the generator look wrong whenever someone diffed it against the
-  // live plist, which is how the wrapper drift stayed unexplained for two days.
-  console.log(
-    renderPlist(
-      plistOptionsForEntrypoint({
-        execPath: process.execPath,
-        entrypoint: selfProgram(),
-        env: launchdEnv(),
-      }),
-    ),
-  );
+  // Same argv and env `install-daemon` uses.
+  console.log(renderPlist({ argv: daemonArgv(), env: launchdEnv() }));
   return 0;
 }
 

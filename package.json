@@ -1,6 +1,6 @@
 {
   "name": "routines",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Unified scheduler + dispatcher for agent routines with global difficulty routing and explicit provider pins.",
   "private": true,
   "license": "MIT",
@@ -14,7 +14,6 @@
     "typecheck": "bash scripts/typecheck.sh"
   },
   "dependencies": {
-    "@lastdb/app-sdk": "https://github.com/EdgeVector/lastdb/releases/download/sdk-v0.24.0/lastdb-app-sdk-0.24.0.tgz",
     "@sentry/node": "^10.65.0"
   },
   "devDependencies": {

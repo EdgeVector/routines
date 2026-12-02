@@ -34,7 +34,8 @@ def main():
     command = str(root / 'routines/current/source/bin/registry-routines')
     domain = f'gui/{os.getuid()}'
     labels = ['com.edgevector.routinesd', 'com.edgevector.routines-web',
-              'com.edgevector.routines-freeze-watch', 'com.edgevector.routines-hygiene']
+              'com.edgevector.routines-freeze-watch']
+    version = json.loads((Path(__file__).resolve().parent.parent / 'lastdb-app.json').read_text())['version']
     loaded = [label for label in labels if run(['launchctl', 'print', domain + '/' + label], False).returncode == 0]
     if not loaded:
         print('No existing Routines services to reload')
@@ -59,12 +60,12 @@ def main():
             env = plist.setdefault('EnvironmentVariables', {})
             if 'LAST_STACK_APPS_OFF' in os.environ:
                 env['LAST_STACK_APPS_OFF'] = os.environ['LAST_STACK_APPS_OFF']
+            env.pop('LASTGIT_SOCKET', None)
+            env['OBS_SENTRY_RELEASE'] = f'routines@{version}'
             if label.endswith('routinesd'):
                 args = ['daemon', '--stagger-ms', env.get('ROUTINES_STAGGER_MS', '60000')]
             elif label.endswith('routines-web'):
                 args = ['web', '--port', env.get('ROUTINES_WEB_PORT', '4778'), '--host', env.get('ROUTINES_WEB_HOST', '127.0.0.1')]
-            elif label.endswith('routines-hygiene'):
-                args = ['hygiene', '--json', '--ff-install']
             else:
                 old = plist['ProgramArguments']
                 index = old.index('freeze-watch')

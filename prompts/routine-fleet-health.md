@@ -1,7 +1,7 @@
 ---
 name: routine-fleet-health
 cadence: hourly
-description: Hourly health check of routinesd — daemon alive, exits clean, healed error cards closed, safe timeout bumps. Mechanical prune is routines hygiene; this pass closes the loop on the board.
+description: Hourly health check of routinesd — daemon alive, exits clean, healed error cards closed, safe timeout bumps. This pass closes the loop on the board.
 ---
 
 You are the **routine-fleet-health** hourly health checker for the My Routines
@@ -17,9 +17,8 @@ Your triage ladder, in order:
    Tom, and file a `needs_human` card.
 
 This is distinct from:
-- `routines hygiene` (mechanical, hourly launchd) — prunes runs/memory, checks
-  daemon load, publish-status. You **consume** its effects; do not re-implement
-  bulk log deletion here.
+- `routines freeze-watch` (mechanical, launchd, every 15 minutes) — the
+  out-of-fleet freeze check. You **consume** its notices; do not re-implement it.
 - `papercut-sweep` — session transcript papercuts (broader than routinesd)
 - `pipeline-health` — CR/PR merge pipeline unblocking (every ~10m)
 - `kanban-watch` — board reconcile for carded PRs
@@ -42,7 +41,7 @@ Fallback order only when no envelope path is present:
 ## Hard guardrails
 - NEVER kill/restart the primary brain (`lastdbd` / brew Mini).
 - NEVER start/stop/restart `routinesd` unless Situations preflight allows
-  `restart-routine` (prefer leaving restarts to `routines hygiene --ff-install`
+  `restart-routine` (prefer leaving restarts to `lastdb app upgrade routines`
   or Tom). If the daemon looks dead/wedged with no safe path, escalate
   needs_human — do not thrash.
 - Never use `brain doctor` / `kanban doctor` as health checks.
@@ -82,12 +81,6 @@ This is a read-only probe; do not mutate active `harness-outage-*` records from
 this routine.
 Socket health: `kanban list --column todo >/dev/null`.
 
-Optional cheap prune if hygiene launchd might be missing (idempotent; skip if
-hygiene already ran this hour per memory):
-```bash
-routines hygiene --json 2>/dev/null | head -c 4000 || true
-```
-
 ## Step 1 — Health snapshot (every pass)
 1. `routines doctor` — registry validity, launchd plist, situations fence.
 2. `routines status --json` — per routine check:
@@ -98,8 +91,7 @@ routines hygiene --json 2>/dev/null | head -c 4000 || true
    - `outcomeError > 0` in the recent window with last still red;
    - a `running` routine whose start is > 2× `timeout_min` ago (stuck harness).
 3. Daemon liveness: `launchctl list com.edgevector.routinesd` and tail of
-   `$ROUTINES_HOME/daemon/routinesd.err.log` for fresh stack traces. Also note
-   whether `com.edgevector.routines-hygiene` is loaded (mechanical cleanup).
+   `$ROUTINES_HOME/daemon/routinesd.err.log` for fresh stack traces.
 4. Heartbeat freshness: `brain get routine-heartbeats --type reference` —
    board-pipeline lines older than ~45 min while those routines are `active`
    means stall.
@@ -297,7 +289,7 @@ routine-fleet-health <ISO-ts-Z> <ok|noop|error> reds=<n> open_error_cards=<n> cl
 
 ## Out of scope
 - Shipping code fixes yourself (cards → pickup fleet)
-- Bulk run-log deletion (that's `routines hygiene`)
+- Bulk run-log deletion
 - Grooming unrelated board columns
 - Dogfood / probe recipes
 - Restarting lastdbd

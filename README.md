@@ -231,35 +231,20 @@ routines pause|resume <id>    # toggle status
 routines route <id> --harness codex --model gpt-5.5
 routines route <id> --harness grok --model grok-4.5
 routines logs <id>            # recent runs (--path, --tail, --json)
-routines publish-status       # publish slim fleet status + recent run summaries to LastDB
-routines read-status          # read and validate the bounded fleet view
-routines hygiene              # mechanical cleanup (prune runs/memory, daemon check, publish)
-routines hygiene --dry-run    # report only
 routines web                  # serve the local dashboard (localhost); --port, --host
 routines doctor               # validate registry + environment (+ configurations project-config)
 routines daemon               # the scheduler loop (launchd entrypoint); --once, --catchup <s>
 routines install-daemon       # install + load the launchd user agent
-routines install-hygiene      # install + load hourly mechanical hygiene launchd agent
 routines install-freeze-watch  # install + load the OUT-OF-FLEET fleet-freeze watchdog
 routines freeze-watch         # one freeze check; exit 0 ok, 1 frozen, 3 cannot judge
-routines print-plist          # preview the launchd plist
+routines print-plist          # preview the launchd plist (same command as install-daemon)
 ```
 
-### Fleet hygiene (automatic cleanup)
+### Fleet health
 
-Three complementary layers:
+Two layers:
 
-1. **`routines hygiene`** (mechanical, no LLM) — prunes old run dirs under
-   `~/.routines/runs` (keep last 20 per id **or** last 7 days), truncates
-   `memory.md` files to the last 100 lines, drops stale
-   `error-escalate/*.json`, checks that `com.edgevector.routinesd` is loaded,
-   and runs `publish-status`. The installed hourly agent also runs
-   `--ff-install`, which refreshes a stale app-registry daemon install.
-   Install hourly via
-   `routines install-hygiene` (label `com.edgevector.routines-hygiene`), which
-   writes a stable launcher at `~/.routines/daemon/run-hygiene.sh`. Shell
-   wrapper for manual runs: `scripts/routines-hygiene.sh`.
-2. **`routines freeze-watch`** (mechanical, no LLM, **not a routine**) — the
+1. **`routines freeze-watch`** (mechanical, no LLM, **not a routine**) — the
    out-of-fleet watchdog. Every other detector that watched routinesd was
    dispatched BY routinesd, so each shared the fate of its subject: on
    2026-10-01 routinesd dispatched nothing for 59h48m across four daemon
@@ -283,7 +268,7 @@ Three complementary layers:
    legitimately paused/retired/dogfood-only. It posts one `situations notice`
    per episode (plus one on recovery) and exits `3`, never `0`, when it cannot
    read what it needs to judge.
-3. **`routine-fleet-health`** (agent, hourly) — closes healed
+2. **`routine-fleet-health`** (agent, hourly) — closes healed
    `routine-error-*` cards, safe registry timeout bumps for chronic 124s,
    dedupes against error-escalate, files pickup cards only when needed.
    Canonical prompt: `prompts/routine-fleet-health.md` (copy into
@@ -378,86 +363,14 @@ state.
 The JSON API (for scripting): `GET /api/routines`, `GET /api/routines/<id>/runs`,
 `GET /api/routines/<id>/runs/<stamp|latest>`, and `POST /api/routines/<id>/{run,pause,resume,route}`.
 
-## LastDB fleet status publish
-
-The publisher uses three schema-owned record types:
-
-- `RoutineStatus` owns one status record for each routine identifier.
-- Its field `fleet_bucket` is marked as an alternate key, ordered by `status` and then `group_id`. LastDB computes the entries from the record. A read names the field in `via`; a write sends no key value.
-- `RoutineRunSummaryV2` owns separate run records by routine identifier and run stamp.
-- `FleetSummary` owns the fleet counts and digest. The publisher writes this record last.
-
-Canonical field reuse supplies field definitions and types. Each schema owns its values.
-The publisher does not copy status payloads into a second fleet schema.
-The native status mutation updates the record and its alternate entries in one transaction.
-The 16 bucket values and the status, display-group, identifier order stay the same.
-A read through the marked field that LastDB is still filling is refused with the code `key_filling` (the SDK's `isKeyFilling()`); the client sends it again.
-Version 0.4.0 takes `@lastdb/app-sdk` as a normal dependency (version in `package.json`, no vendored copy), finds the node's socket through the SDK, and has no `init-status` command (it only wrote a local file that nothing read).
-Version 0.3.0 removed the named `by_fleet` key and marked the field in one schema update. On a database that holds `RoutineStatus` records the install changes no record: LastDB deletes the old entries and fills the key from the records. It needs a LastDB build with marked fields and a key change on a schema with records (EdgeVector/lastdb #2057, #2058 and #2059).
-
-The request flow is explicit:
-
-1. Use the exact schema names. Ordinary reads and writes never declare schemas.
-2. Capture the actual registry and run history. Refuse an incomplete registry.
-3. Read current status records and all fleet buckets.
-4. Write changed status records and stale deletions at the revision from that read.
-5. Write new run records and bounded retention deletions at the revision from that read.
-6. Write the fleet summary last, at the revision from its read. The reader checks this marker twice, full membership, and both record and fleet digests.
-
-One config lock covers capture through the final marker, and setup.
-The lock belongs to the Routines schema config. It does not reserve a build slot.
-A stale lock requires owner review. The app does not kill its owner.
-
-The publisher excludes prompts and full logs.
-Recent run output has a 2048-byte default cap and common secret assignments are redacted.
-Status and run records have an 8192-byte serialized cap, including canonical field names.
-The fleet summary has a 4096-byte cap.
-
-### Setup
-
-The release has no value conversion.
-The installer places the three schemas from `lastdb-app.json`. The app never declares schemas.
-The primary-reset restrictions remain in force. These commands do not authorize a primary change.
-
-`lastdb-app.json` lists the same three definitions, with every field typed, explicit `record_keys` and the `field_keys` marks, because a registry app lists every schema it declares.
-After a schema change, run `bun scripts/write-app-manifest.ts` to regenerate that list from `src/status-schema.ts`.
-Definitions must already exist in schema service under the registered app owner.
-Generic historical field names do not pass the current canonical-name policy.
-The source declares precise canonical names and preserves the original String field types.
-
-```sh
-routines publish-status --json
-routines read-status --json
-```
-
-`ROUTINES_STATUS_SCHEMA_CONFIG` selects the path of the fleet config lock.
-The default is `$ROUTINES_HOME/state/status-schemas.json` (`~/.routines` when `ROUTINES_HOME` is unset).
-
-The app finds the node through the SDK: `LASTDB_SOCKET_PATH` (the launcher sets it to the app socket), else `FOLDDB_SOCKET_PATH`, else the node's socket under `LASTDB_HOME` (default `~/.lastdb`).
-The SDK sends `X-LastDB-Client: routines`, and `X-LastDB-App` when `LASTDB_APP` is set. A direct run (the daemon, the web page, hygiene) leaves it unset and uses the owner socket.
-
-### Validation scope
+## Validation scope
 
 Source syntax and type checks do not prove the running app.
 The required merge checks are `ci-required` and `generated-evidence`.
-`ci-required` includes `node-proof`: a `lastdb dev` node, this checkout installed on it, the manifest's install steps (prepare, then probe) in a clean clone, and `scripts/check-on-node.sh`, which writes and reads the fleet status through `publish-status` and `read-status` and compares the output.
-It includes `app-ci-rules`, the EdgeVector lint of the three app rules (the SDK is a dependency, the SDK finds the socket, app CI starts nodes with `lastdb dev`).
-The latency workflow compares this change with the pull request base on the latest LastDB nightly. Each arm is a fresh `lastdb dev` node (sessions `before-N` and `after-N`) with that arm's own checkout installed on it by `lastdb dev install`.
-The harness reads records back through the SDK (`scripts/node-probe.ts`) and node state through `lastdb status --json`, and cleans with `lastdb admin storage cleanup`.
-The workflow keeps its `benchmark-complete` check: every arm and operation must pass, and the artifact must be verified.
-A comparison with an absent posture dependency must retain the real ENOENT error and unknown posture in both arms.
-Such a result measures publication and lookup latency with that dependency absent.
-It does not prove nominal live posture collection, and no posture gate is changed.
-Cloud sync stays off for CI nodes.
-Native fleet reads retain all 25 fields and all 16 hashes. The page plan uses the database's 10,000-key work gate.
-The page plan reserves half the gate for selectors and metadata. Each selected address adds one unit; each projected field adds value work.
-The 16 full-field queries start with six records per hash. The reader drains every opaque cursor and checks complete membership and range order.
-`ROUTINES_STATUS_READ_TRACE_FILE` enables explicit page diagnostics without field values.
-CI retains every page's selectors, status, cursor, count, and continuation. Each CLI call records its page count and full elapsed time.
-The comparison enables the same transport trace in both arms, so both latency samples include the trace cost.
-A baseline that fails schema admission supplies no before latency and cannot count as a passing comparison.
-The comparison records each field's present, absent, or null state and the record metadata block.
-It verifies complete primary membership and real per-field counts; it does not require a value in every declared field.
+`ci-required` includes `install-proof`: the manifest's install steps (prepare, then probe) in a clean clone, the typecheck, and `scripts/check-on-node.sh`.
+That script runs in a scratch home. It writes a run, a pause and a resume through the app's commands, reads them back with `status` and `logs`, and checks that a removed registry file leaves the status.
+It includes `app-ci-rules`, the EdgeVector lint of the three app rules (a node is reached through the SDK, app CI starts nodes with `lastdb dev`).
+The app keeps no records in LastDB and declares no access (`schemas` is empty in `lastdb-app.json`), so CI starts no node; `lastdb dev install` refuses a manifest without access.
 
 ## Daemon
 
@@ -492,6 +405,12 @@ for older runners and prompts that have not yet adopted the sink.
 routines install-daemon                          # bootstrap under launchd
 routines daemon --once --catchup 60              # single evaluation pass
 ```
+
+Service files have one command form, `<apps root>/routines/current/source/bin/registry-routines <verb> <args>`
+(`daemon --stagger-ms <n>`, `freeze-watch --notify`). `routines install-daemon`, `install-freeze-watch` and
+`print-plist` write it, and `scripts/registry-services.py` (the manifest's `post_install`) rewrites the services that are
+already loaded to it on each `lastdb app upgrade routines`, sets `OBS_SENTRY_RELEASE` to `routines@<version>`, and drops `LASTGIT_SOCKET`.
+`ROUTINES_FALLBACK_CHAIN` lives in the service file's environment: `install-daemon` takes it from the installing environment and the upgrade keeps what the file holds.
 
 `routines install-daemon` also enables Sentry for the launchd-managed daemon by
 setting `OBS_SENTRY_DSN=lastsecrets://obs-sentry-dsn-routines`,
